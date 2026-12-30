@@ -8,7 +8,8 @@ namespace Sieve.Models
         NoRequirements,
         Ready,
         Review,
-        Missing
+        Missing,
+        Blocked
     }
 
     public sealed class DocumentCompatibilitySummary
@@ -16,24 +17,27 @@ namespace Sieve.Models
         public int MatchedCount { get; private set; }
         public int ClosestCount { get; private set; }
         public int MissingCount { get; private set; }
-        public int TotalCount => MatchedCount + ClosestCount + MissingCount;
+        public int BlockedCount { get; private set; }
+        public int TotalCount => MatchedCount + ClosestCount + MissingCount + BlockedCount;
         public DocumentCompatibilityState State { get; private set; }
 
-        public string Label => State == DocumentCompatibilityState.Missing
-            ? "Missing plugins"
-            : State == DocumentCompatibilityState.Review
-                ? "Review versions"
-                : State == DocumentCompatibilityState.NoRequirements
-                    ? "No requirements detected"
-                : "Ready to launch";
+        public string Label => State switch
+        {
+            DocumentCompatibilityState.Blocked => "Blocked plugins",
+            DocumentCompatibilityState.Missing => "Missing plugins",
+            DocumentCompatibilityState.Review => "Review versions",
+            DocumentCompatibilityState.NoRequirements => "No requirements detected",
+            _ => "Ready to launch"
+        };
 
-        public string Description => State == DocumentCompatibilityState.Missing
-            ? "Install or resolve the missing requirements before launching."
-            : State == DocumentCompatibilityState.Review
-                ? "Every requirement is available; review the selected version alternatives."
-                : State == DocumentCompatibilityState.NoRequirements
-                    ? "Sieve could not identify external plugin signatures; no load set will be generated."
-                    : "Every detected requirement has an installed match.";
+        public string Description => State switch
+        {
+            DocumentCompatibilityState.Blocked => "Review the blocked requirements below before opening this document.",
+            DocumentCompatibilityState.Missing => "Install or resolve the missing requirements before launching.",
+            DocumentCompatibilityState.Review => "Review the suggested plugin versions.",
+            DocumentCompatibilityState.NoRequirements => "Sieve could not identify external plugin signatures.",
+            _ => "Every detected requirement has an installed match."
+        };
 
         public static DocumentCompatibilitySummary From(DocumentAnalysisResult result)
         {
@@ -42,16 +46,18 @@ namespace Sieve.Models
             {
                 MatchedCount = matches.Count(match => HasStatus(match, "Matched")),
                 ClosestCount = matches.Count(match => HasStatus(match, "Closest")),
-                MissingCount = matches.Count(match => HasStatus(match, "Missing"))
+                MissingCount = matches.Count(match => HasStatus(match, "Missing")),
+                BlockedCount = matches.Count(match => HasStatus(match, "Blocked"))
             };
 
-            summary.State = summary.TotalCount == 0
-                ? DocumentCompatibilityState.NoRequirements
-                : summary.MissingCount > 0
-                ? DocumentCompatibilityState.Missing
-                : summary.ClosestCount > 0
-                    ? DocumentCompatibilityState.Review
-                    : DocumentCompatibilityState.Ready;
+            summary.State = summary switch
+            {
+                { BlockedCount: > 0 } => DocumentCompatibilityState.Blocked,
+                { MissingCount: > 0 } => DocumentCompatibilityState.Missing,
+                { ClosestCount: > 0 } => DocumentCompatibilityState.Review,
+                { TotalCount: 0 } => DocumentCompatibilityState.NoRequirements,
+                _ => DocumentCompatibilityState.Ready
+            };
 
             return summary;
         }

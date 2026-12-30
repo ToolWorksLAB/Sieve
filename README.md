@@ -6,7 +6,7 @@ Sieve is a Rhino 8 utility plugin for launching Grasshopper with a controlled se
 
 Sieve targets Rhino **8.20 or newer** with the .NET runtime on Windows and macOS. On Windows, select .NET Core with `SetDotNetRuntime` if Rhino is using .NET Framework. [Rhino runtime guide](https://developer.rhino3d.com/guides/rhinocommon/moving-to-dotnet-core/)
 
-1. Download the `.yak` installer from the [Sieve release](https://github.com/ToolWorksLAB/Sieve/releases/tag/v1.0.0-rc.1). The raw `Sieve.rhp` is available on the same page.
+1. Download the Rhino 8 `.yak` installer from [Sieve releases](https://github.com/ToolWorksLAB/Sieve/releases).
 2. Drag the `.yak` file onto a running Rhino 8 window. You can also run `_-PackageManager _Install "<full path to the .yak file>"` in Rhino. [McNeel’s installation instructions](https://discourse.mcneel.com/t/rhino-for-mac-drag-drop-install-for-yak-files/164505/5)
 3. Restart Rhino and run `Sieve` before opening Grasshopper.
 
@@ -17,17 +17,27 @@ To build the plug-in, run `dotnet build Sieve/Sieve.csproj --configuration Relea
 1. Run the Rhino command `Sieve`.
 2. The minimal native Eto home screen opens immediately.
 3. Use `Basics` to launch Grasshopper with known external plugins blocked.
-4. Use `All Plugins` to enable every managed plugin group and launch Grasshopper.
+4. Use `All Plugins` to enable managed plugin groups and launch Grasshopper. Sieve keeps plugins with a known startup blocker disabled and reports the reason.
 5. Use `+` to start a new preset.
 6. Use `Manual` for the compact plugin table and scan controls.
 7. Press `Scan` only when you want to refresh plugin discovery.
 8. Save the selection as a named preset if it is a repeatable workflow. Presets can include an icon, a short description, and can be exported as a `.txt` summary.
 
-Sieve blocks unselected candidates by renaming the loadable file with a `.sieve-disabled` suffix before Grasshopper starts. On Rhino shutdown, Sieve tries to restore disabled files automatically. If Rhino crashes or is force-closed, reopen Rhino, run `Sieve`, and press `Restore`.
+Sieve blocks unselected candidates by renaming the loadable file with a `.sieve-disabled` suffix before Grasshopper starts. On Rhino shutdown, Sieve tries to restore plugins that can be enabled automatically. If Rhino crashes or is force-closed, reopen Rhino, run `Sieve`, and press `Restore`. Files with a known startup blocker stay disabled until the underlying issue is resolved.
+
+## Export and import presets
+
+Open the **⋮** menu on a preset and choose **Export package** to save an importable `.sievepack`. It includes that preset’s name, icon, description, selected plug-ins, and available companion files. Use **Export summary (.txt)** for a readable list.
+
+Use **Import package** in Sieve’s Settings to install a package and add its preset. Settings also has an export for the full library, including pins. Share third-party files only when their licenses permit redistribution.
 
 ## Important constraint
 
 Grasshopper cannot unload assemblies that are already initialized in the current Rhino process. Sieve should be used before opening Grasshopper in a fresh Rhino session. Once Grasshopper has loaded a plugin, disabling that plugin affects the next Grasshopper startup, not the already-running session.
+
+### LeafVein startup error
+
+One legacy LeafVein build can stop Grasshopper startup with an `Expected string, got NoneType` breakpoint in `satuma_import` when its `leafvein.dll` companion is missing. Sieve recognizes the affected build and keeps it disabled during launch and package import when the DLL is absent. To use LeafVein, install the complete vendor package with `leafvein.dll` in Grasshopper's Libraries folder, then restart Rhino and enable LeafVein in Sieve.
 
 ## Scanned plugin types
 
@@ -62,6 +72,8 @@ Use `Open GH file` on the home screen to analyze a `.gh` or `.ghx` file. You can
 - Missing requirements are listed before launch.
 - `Load set` applies the matched plugin set.
 - `Load + launch` applies the matched plugin set and opens Grasshopper.
+
+Use **Choose file** if the definition uses paths relative to its own folder. Grasshopper opens the original file when you use the picker. Dragging a file into Sieve stages a temporary copy.
 
 ## UI note
 

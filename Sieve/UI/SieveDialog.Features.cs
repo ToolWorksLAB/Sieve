@@ -329,11 +329,18 @@ namespace Sieve.UI
         private List<PreflightItem> BuildPreflightItems()
         {
             var items = new List<PreflightItem>();
-            var active = _candidates.Where(item => item.Load).ToList();
-            if (active.Count == 0)
+            var selected = _candidates.Where(item => item.Load).ToList();
+            if (selected.Count == 0)
                 items.Add(new PreflightItem("Check", "No managed plugins are selected", "Grasshopper will open with native components only."));
             else
-                items.Add(new PreflightItem("Ready", $"{active.Count} managed files selected", "One variant is selected for each plugin group."));
+                items.Add(new PreflightItem("Selection", $"{selected.Count} managed files selected", "Review the files and requirements below."));
+
+            var blocked = _candidates
+                .Select(candidate => (Candidate: candidate, Warning: PluginPolicy.GetLoadWarning(candidate.OriginalPath)))
+                .Where(item => !string.IsNullOrEmpty(item.Warning))
+                .ToList();
+            foreach (var item in blocked)
+                items.Add(new PreflightItem("Blocked", item.Candidate.Name, item.Warning));
 
             var pinned = _candidates.Where(item => _settings.PinnedPluginPaths.Contains(item.OriginalPath, StringComparer.OrdinalIgnoreCase)).ToList();
             if (pinned.Count > 0)
@@ -342,7 +349,7 @@ namespace Sieve.UI
             foreach (var group in BuildGroups().Where(item => item.Load && BuildReleases(item).Count > 1))
                 items.Add(new PreflightItem("Resolved", group.Name, $"{BuildReleases(group).Count} releases found; one release will load with its companion files."));
 
-            if (_documentResult != null)
+            if (_documentResult != null && !string.IsNullOrEmpty(_launchDocument))
             {
                 foreach (var match in _documentResult.Matches.Where(item => item.Status == "Missing"))
                     items.Add(new PreflightItem("Missing", match.Requirement.Name, match.Note));
@@ -412,7 +419,7 @@ namespace Sieve.UI
     <div>
       <a class='back' href='/manual'>Back</a>
       <h1>Preflight</h1>
-      <div class='manual-meta'>{groups} plugin groups / {active} files / {_launchLabel}</div>
+      <div class='manual-meta'>{groups} plugin groups / {active} files / {H(_launchLabel)}</div>
     </div>
     <div class='manual-actions'><a href='/manual'>Adjust</a><a class='fill' href='/preflight-launch'>Launch</a></div>
   </header>
@@ -574,12 +581,16 @@ namespace Sieve.UI
                     var category = candidate.Kind == "GHUSER"
                         ? FirstNonEmpty(candidate.SubCategory, candidate.Category, "Uncategorized")
                         : FirstNonEmpty(candidate.Category, "Plugin file");
-                    var action = release.Load
+                    var warning = PluginPolicy.GetLoadWarning(candidate.OriginalPath);
+                    var blocked = !string.IsNullOrEmpty(warning);
+                    var action = blocked
+                        ? string.Empty
+                        : release.Load
                         ? "<span class='file-selected'>Selected</span>"
                         : $"<a href='/release?key={Url(Encode(group.Key))}&amp;release={Url(Encode(release.Key))}'>Use version</a>";
                     return $@"<tr class='{(candidate.Load ? "active-file" : "")}'>
-  <td><span class='file-status'>{(candidate.Load ? "Active" : "Blocked")}</span></td>
-  <td><strong>{H(displayName)}</strong><small>{H(category)}</small></td>
+  <td><span class='file-status'>{(blocked ? "Blocked" : candidate.Load ? "Active" : "Disabled")}</span></td>
+  <td><strong>{H(displayName)}</strong><small>{H(blocked ? warning : category)}</small></td>
   <td>{H(GetCandidateVersion(candidate, release))}</td>
   <td class='path-cell' title='{Attr(candidate.OriginalPath)}'>{H(candidate.OriginalPath)}</td>
   <td>{action}</td>
