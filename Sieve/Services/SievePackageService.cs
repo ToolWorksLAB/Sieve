@@ -74,6 +74,11 @@ namespace Sieve.Services
             settings.Presets ??= new List<SievePreset>();
             settings.PinnedPluginPaths ??= new List<string>();
             var installed = (candidates ?? Enumerable.Empty<PluginCandidate>()).ToList();
+            var installedPayloads = package.Payloads.Count == 0 ? null : installed
+                .Select(candidate => new { Candidate = candidate, Payload = GrasshopperPaths.GetPortablePayload(candidate.OriginalPath) })
+                .Where(item => item.Payload != null && string.Equals(Path.GetFileName(item.Payload.ArchiveKey),
+                    package.PackageId, StringComparison.OrdinalIgnoreCase))
+                .ToLookup(item => Path.GetFileName(item.Payload.Directory), item => item.Candidate, StringComparer.OrdinalIgnoreCase);
             var result = new SievePackageImportResult();
 
             foreach (var source in (package.Presets ?? new List<SievePackagePreset>()).Where(item => item != null))
@@ -81,7 +86,7 @@ namespace Sieve.Services
                 var paths = new List<string>();
                 foreach (var reference in (source.Plugins ?? new List<SievePackagePluginReference>()).Where(item => item != null))
                 {
-                    var candidate = FindCandidate(reference, installed);
+                    var candidate = FindCandidate(reference, installed, installedPayloads);
                     if (candidate == null)
                     {
                         result.PluginReferencesMissing++;
@@ -105,7 +110,7 @@ namespace Sieve.Services
 
             foreach (var reference in (package.PinnedPlugins ?? new List<SievePackagePluginReference>()).Where(item => item != null))
             {
-                var candidate = FindCandidate(reference, installed);
+                var candidate = FindCandidate(reference, installed, installedPayloads);
                 if (candidate == null)
                 {
                     result.PluginReferencesMissing++;
@@ -162,24 +167,33 @@ namespace Sieve.Services
             };
         }
 
-        private static PluginCandidate FindCandidate(SievePackagePluginReference reference, IReadOnlyCollection<PluginCandidate> installed)
+        private static PluginCandidate FindCandidate(
+            SievePackagePluginReference reference,
+            IReadOnlyCollection<PluginCandidate> installed,
+            ILookup<string, PluginCandidate> installedPayloads)
         {
             if (reference == null)
                 return null;
 
-            return installed
+            var hasPayload = installedPayloads != null && !string.IsNullOrWhiteSpace(reference.PayloadId);
+            var candidates = hasPayload ? installedPayloads[reference.PayloadId] : installed;
+            return candidates
                 .Where(candidate => KindMatches(reference, candidate))
                 .Select(candidate => new
                 {
                     Candidate = candidate,
                     Score = MatchScore(reference, candidate),
+                    PayloadFile = hasPayload && string.Equals(reference.FileName, Path.GetFileName(candidate.OriginalPath),
+                        StringComparison.OrdinalIgnoreCase),
                     ExactVersion = string.Equals(reference.Version, candidate.Version, StringComparison.OrdinalIgnoreCase)
                 })
                 .Where(match => match.Score < int.MaxValue)
-                .OrderBy(match => match.Score)
+                .OrderByDescending(match => match.PayloadFile)
+                .ThenBy(match => match.Score)
                 .ThenByDescending(match => match.ExactVersion)
                 .ThenBy(match => match.Candidate.IsDisabled)
                 .ThenBy(match => match.Candidate.OriginalPath.Length)
+                .ThenBy(match => match.Candidate.OriginalPath, StringComparer.OrdinalIgnoreCase)
                 .Select(match => match.Candidate)
                 .FirstOrDefault();
         }

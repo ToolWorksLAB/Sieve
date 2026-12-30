@@ -174,7 +174,8 @@ namespace Sieve.Services
                     var stagedPayload = new StagedPayload
                     {
                         Temporary = temporary,
-                        Destination = destination
+                        Destination = destination,
+                        Files = payload.Files
                     };
                     staged.Add(stagedPayload);
                     foreach (var file in payload.Files)
@@ -192,6 +193,22 @@ namespace Sieve.Services
                         if (!string.Equals(ComputeSha256(target), file.Sha256, StringComparison.OrdinalIgnoreCase))
                             throw new InvalidDataException($"Package file hash verification failed: {file.RelativePath}");
                         result.FilesInstalled++;
+                    }
+                }
+
+                foreach (var item in staged)
+                {
+                    foreach (var file in item.Files.Where(file => string.Equals(
+                        Path.GetFileName(file.RelativePath), PluginPolicy.LeafVeinFileName, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        var path = Path.Combine(item.Temporary, FromArchivePath(file.RelativePath));
+                        var warning = PluginPolicy.GetLoadWarning(path, librariesRoot);
+                        if (string.IsNullOrEmpty(warning))
+                            continue;
+
+                        File.Move(path, path + PluginCandidate.DisabledSuffix);
+                        if (!result.LoadWarnings.Contains(warning))
+                            result.LoadWarnings.Add(warning);
                     }
                 }
 
@@ -288,6 +305,23 @@ namespace Sieve.Services
                 };
             }
 
+            if (!includeFolder && PluginPolicy.IsKnownLeafVeinBuild(candidate.OriginalPath))
+            {
+                var dependencies = new[]
+                {
+                    Path.Combine(folder, PluginPolicy.LeafVeinDependencyName),
+                    Path.Combine(folder, "leafvein", PluginPolicy.LeafVeinDependencyName)
+                };
+                foreach (var dependency in dependencies.Where(File.Exists))
+                {
+                    result[dependency] = new PayloadSourceFile
+                    {
+                        SourcePath = dependency,
+                        RelativePath = Path.GetRelativePath(folder, dependency)
+                    };
+                }
+            }
+
             return result.Values.ToList();
         }
 
@@ -368,11 +402,17 @@ namespace Sieve.Services
         private static bool PayloadMatchesInstalledFiles(string destination, SievePackagePayload payload)
         {
             var existingCount = EnumerateFilesWithoutReparsePoints(destination).Count();
+            var matchedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             return existingCount == payload.Files.Count && payload.Files.All(file =>
             {
                 var path = Path.GetFullPath(Path.Combine(destination, FromArchivePath(file.RelativePath)));
                 EnsureWithin(path, destination);
-                return File.Exists(path) &&
+                if (!File.Exists(path) &&
+                    !path.EndsWith(PluginCandidate.DisabledSuffix, StringComparison.OrdinalIgnoreCase) &&
+                    PluginPolicy.IsLoadableExtension(path))
+                    path += PluginCandidate.DisabledSuffix;
+
+                return matchedPaths.Add(path) && File.Exists(path) &&
                     new FileInfo(path).Length == file.Length &&
                     string.Equals(ComputeSha256(path), file.Sha256, StringComparison.OrdinalIgnoreCase);
             });
@@ -509,6 +549,7 @@ namespace Sieve.Services
         {
             public string Temporary { get; set; }
             public string Destination { get; set; }
+            public IReadOnlyCollection<SievePackagePayloadFile> Files { get; set; }
         }
     }
 
@@ -517,5 +558,6 @@ namespace Sieve.Services
         public int PayloadsInstalled { get; set; }
         public int PayloadsAlreadyInstalled { get; set; }
         public int FilesInstalled { get; set; }
+        public List<string> LoadWarnings { get; } = new List<string>();
     }
 }

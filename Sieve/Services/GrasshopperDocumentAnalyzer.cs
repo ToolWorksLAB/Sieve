@@ -15,6 +15,12 @@ namespace Sieve.Services
     {
         public const int MaximumDocumentBytes = 128 * 1024 * 1024;
         private static readonly Regex AssemblyNamePattern = new Regex(@"([A-Za-z][A-Za-z0-9_. +\-]{1,80}),\s*Version=([0-9]+(?:\.[0-9]+){1,3})", RegexOptions.Compiled);
+        private static readonly Regex PluginFamilySuffix = new Regex(
+            @"[._ -]+(?:(?:gh|grasshopper)(?:[._ -]+(?:commonsdk|sdk))?|commonsdk|sdk)$",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        private static readonly Regex PluginVersionSuffix = new Regex(
+            @"[._ -]+(?:[vrp][._ -]*)?[0-9]+(?:[._-][0-9]+)*$",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         private const int MaxEmbeddedClusterCount = 512;
         private const int MaxArchiveDepth = 16;
         private const int MaxEmbeddedClusterBytes = 32 * 1024 * 1024;
@@ -288,11 +294,12 @@ namespace Sieve.Services
             foreach (var requirement in requirements)
             {
                 var candidates = installed
-                    .Where(candidate => IsCandidateMatch(requirement, candidate))
                     .Where(candidate => PluginPolicy.IsManageablePath(candidate.OriginalPath))
+                    .Select(candidate => (Candidate: candidate, Distance: PluginFamilyDistance(requirement.Name, candidate)))
+                    .Where(item => item.Distance < int.MaxValue)
                     .ToList();
 
-                if (!candidates.Any())
+                if (candidates.Count == 0)
                 {
                     yield return new DocumentPluginMatch
                     {
@@ -303,12 +310,27 @@ namespace Sieve.Services
                     continue;
                 }
 
-                var best = candidates
-                    .OrderBy(candidate => candidate.Kind == "GHA" ? 0 : 1)
-                    .ThenBy(candidate => PluginFamilyDistance(requirement.Name, candidate))
-                    .ThenBy(candidate => VersionDistance(requirement.Version, candidate.Version))
-                    .ThenBy(candidate => candidate.OriginalPath.Length)
+                var match = candidates
+                    .Select(item => (item.Candidate, item.Distance, Warning: PluginPolicy.GetLoadWarning(item.Candidate.OriginalPath)))
+                    .OrderBy(item => item.Candidate.Kind == "GHA" ? 0 : 1)
+                    .ThenBy(item => item.Distance)
+                    .ThenBy(item => !string.IsNullOrEmpty(item.Warning))
+                    .ThenBy(item => VersionDistance(requirement.Version, item.Candidate.Version))
+                    .ThenBy(item => item.Candidate.OriginalPath.Length)
                     .First();
+                var best = match.Candidate;
+
+                if (!string.IsNullOrEmpty(match.Warning))
+                {
+                    yield return new DocumentPluginMatch
+                    {
+                        Requirement = requirement,
+                        Candidate = best,
+                        Status = "Blocked",
+                        Note = match.Warning
+                    };
+                    continue;
+                }
 
                 var exact = !string.IsNullOrWhiteSpace(requirement.Version) &&
                     Version.TryParse(requirement.Version, out var requiredVersion) &&
@@ -327,35 +349,27 @@ namespace Sieve.Services
             }
         }
 
-        private static bool IsCandidateMatch(DocumentPluginRequirement requirement, PluginCandidate candidate)
-        {
-            var requirementFamily = GetPluginFamilyName(requirement.Name);
-            var assemblyName = ResolveAssemblyName(candidate);
-            return ContainsLoose(assemblyName, requirement.Name) ||
-                ContainsLoose(candidate.Name, requirement.Name) ||
-                ContainsLoose(Path.GetFileNameWithoutExtension(candidate.OriginalPath), requirement.Name) ||
-                ContainsLoose(candidate.Category, requirement.Name) ||
-                ContainsLoose(requirement.Name, candidate.Name) ||
-                ContainsLoose(candidate.Name, requirementFamily) ||
-                ContainsLoose(Path.GetFileNameWithoutExtension(candidate.OriginalPath), requirementFamily);
-        }
-
         private static int PluginFamilyDistance(string requirementName, PluginCandidate candidate)
         {
-            var family = NormalizeName(GetPluginFamilyName(requirementName));
-            var candidateAssembly = NormalizeName(ResolveAssemblyName(candidate));
-            var candidateName = NormalizeName(candidate.Name);
-            var candidateFile = NormalizeName(Path.GetFileNameWithoutExtension(candidate.OriginalPath));
+            var name = NormalizeName(requirementName);
+            var assembly = ResolveAssemblyName(candidate);
+            var file = Path.GetFileNameWithoutExtension(candidate.OriginalPath);
 
-            if (string.Equals(candidateAssembly, NormalizeName(requirementName), StringComparison.OrdinalIgnoreCase))
+            if (NameMatches(NormalizeName(assembly), name))
                 return 0;
-            if (string.Equals(candidateFile, NormalizeName(requirementName), StringComparison.OrdinalIgnoreCase))
+            if (NameMatches(NormalizeName(file), name))
                 return 1;
-            if (string.Equals(candidateName, family, StringComparison.OrdinalIgnoreCase) || string.Equals(candidateFile, family, StringComparison.OrdinalIgnoreCase))
+            if (NameMatches(NormalizeName(candidate.Name), name) || NameMatches(NormalizeName(candidate.Category), name))
                 return 2;
-            if (candidateFile.Contains(family, StringComparison.OrdinalIgnoreCase))
+
+            var family = NormalizeName(PluginFamilySuffix.Replace((requirementName ?? string.Empty).Trim(), string.Empty));
+            if (NameMatches(GetCandidateFamilyName(assembly), family) ||
+                NameMatches(GetCandidateFamilyName(file), family) ||
+                NameMatches(GetCandidateFamilyName(candidate.Name), family) ||
+                NameMatches(GetCandidateFamilyName(candidate.Category), family))
                 return 3;
-            return 10;
+
+            return int.MaxValue;
         }
 
         private static string ResolveAssemblyName(PluginCandidate candidate)
@@ -385,29 +399,17 @@ namespace Sieve.Services
             return string.Empty;
         }
 
-        private static string GetPluginFamilyName(string requirementName)
+        private static string GetCandidateFamilyName(string value)
         {
-            var value = requirementName ?? string.Empty;
-            foreach (var marker in new[] { ".Gh.", ".GH.", ".Grasshopper.", ".CommonSdk", ".CommonSDK", ".Sdk", ".SDK" })
-            {
-                var index = value.IndexOf(marker, StringComparison.Ordinal);
-                if (index > 0)
-                    value = value.Substring(0, index);
-            }
-
-            return value.Replace(".Gh", "", StringComparison.OrdinalIgnoreCase)
-                .Replace(".GH", "", StringComparison.OrdinalIgnoreCase)
-                .Replace(".", "")
-                .Trim();
+            var name = PluginVersionSuffix.Replace((value ?? string.Empty).Trim(), string.Empty);
+            name = PluginFamilySuffix.Replace(name, string.Empty);
+            return NormalizeName(PluginVersionSuffix.Replace(name, string.Empty));
         }
 
-        private static bool ContainsLoose(string left, string right)
+        private static bool NameMatches(string candidate, string requirement)
         {
-            left = NormalizeName(left);
-            right = NormalizeName(right);
-            return !string.IsNullOrWhiteSpace(left) &&
-                !string.IsNullOrWhiteSpace(right) &&
-                (left.Contains(right, StringComparison.OrdinalIgnoreCase) || right.Contains(left, StringComparison.OrdinalIgnoreCase));
+            return !string.IsNullOrEmpty(requirement) &&
+                string.Equals(candidate, requirement, StringComparison.OrdinalIgnoreCase);
         }
 
         private static string NormalizeName(string value)

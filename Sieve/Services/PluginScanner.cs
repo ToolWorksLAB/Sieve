@@ -358,6 +358,10 @@ namespace Sieve.Services
 
         private static string InferUserObjectGroupName(string originalPath, string sourceRoot)
         {
+            var portable = GrasshopperPaths.GetPortablePayload(originalPath);
+            if (portable != null)
+                return portable.Name;
+
             var parts = originalPath.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
                 .Where(part => !string.IsNullOrWhiteSpace(part))
                 .ToList();
@@ -409,7 +413,8 @@ namespace Sieve.Services
                    string.Equals(normalized, "userobject", StringComparison.OrdinalIgnoreCase) ||
                    string.Equals(normalized, "userobjects", StringComparison.OrdinalIgnoreCase) ||
                    string.Equals(normalized, "ghuser", StringComparison.OrdinalIgnoreCase) ||
-                   string.Equals(normalized, "ghusers", StringComparison.OrdinalIgnoreCase);
+                   string.Equals(normalized, "ghusers", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(normalized, "sievemanaged", StringComparison.OrdinalIgnoreCase);
         }
 
         private static string FirstNonEmpty(params string[] values)

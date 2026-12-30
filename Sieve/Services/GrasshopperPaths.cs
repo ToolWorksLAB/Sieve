@@ -35,6 +35,38 @@ namespace Sieve.Services
                 ?? Path.Combine(profiles.FirstOrDefault(Directory.Exists) ?? profiles[0], folderName);
         }
 
+        internal static PortablePayload GetPortablePayload(string filePath)
+        {
+            for (var payloadDirectory = Path.GetDirectoryName(filePath); !string.IsNullOrEmpty(payloadDirectory);
+                payloadDirectory = Path.GetDirectoryName(payloadDirectory))
+            {
+                var archiveDirectory = Path.GetDirectoryName(payloadDirectory);
+                var managedDirectory = Path.GetDirectoryName(archiveDirectory);
+                if (!string.Equals(Path.GetFileName(managedDirectory), "SieveManaged", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                var installDirectory = Path.GetDirectoryName(managedDirectory);
+                var rootName = Path.GetFileName(installDirectory);
+                var isUserObjectsRoot = string.Equals(rootName, "UserObjects", StringComparison.OrdinalIgnoreCase);
+                if (!isUserObjectsRoot && !string.Equals(rootName, "Libraries", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                var name = Path.GetFileName(payloadDirectory);
+                var separator = name.IndexOf('-');
+                if (separator >= 5 && separator < name.Length - 1 && (name[0] == 'p' || name[0] == 'P') &&
+                    name.Skip(1).Take(separator - 1).All(char.IsAsciiDigit))
+                    name = name.Substring(separator + 1);
+
+                var archiveKey = Path.Combine(Path.GetDirectoryName(installDirectory) ?? string.Empty,
+                    Path.GetFileName(archiveDirectory));
+                return new PortablePayload(archiveKey, payloadDirectory, name, isUserObjectsRoot);
+            }
+
+            return null;
+        }
+
+        internal sealed record PortablePayload(string ArchiveKey, string Directory, string Name, bool IsUserObjectsRoot);
+
         internal static IEnumerable<string> GetInstalledPlugInPaths()
         {
             var registeredPath = PlugIn.PathFromId(PlugInId);

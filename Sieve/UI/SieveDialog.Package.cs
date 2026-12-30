@@ -115,6 +115,8 @@ namespace Sieve.UI
                 _packageNotice =
                     $"{installed} Imported {result.PresetsImported} presets; mapped " +
                     $"{result.PluginReferencesMapped} plugin references and {result.PinnedPluginsMapped} pins. {missing}";
+                if (install.LoadWarnings.Count > 0)
+                    _packageNotice += " Sieve kept a plugin disabled. " + string.Join(" ", install.LoadWarnings);
             }
             catch (Exception ex)
             {

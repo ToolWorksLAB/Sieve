@@ -11,7 +11,15 @@ namespace Sieve.Services
 {
     public static class PluginGate
     {
+        private static readonly object SelectionSync = new object();
+
         public static IReadOnlyList<string> ApplySelection(IEnumerable<PluginCandidate> candidates)
+        {
+            lock (SelectionSync)
+                return ApplySelectionLocked(candidates);
+        }
+
+        private static IReadOnlyList<string> ApplySelectionLocked(IEnumerable<PluginCandidate> candidates)
         {
             var messages = new List<string>();
             var managed = (candidates ?? Enumerable.Empty<PluginCandidate>())
@@ -23,6 +31,13 @@ namespace Sieve.Services
 
             foreach (var candidate in managed)
             {
+                var warning = PluginPolicy.GetLoadWarning(candidate.OriginalPath);
+                if (!string.IsNullOrEmpty(warning))
+                {
+                    candidate.Warning = warning;
+                    candidate.Load = false;
+                }
+
                 var disabledPath = GetDisabledPath(candidate.OriginalPath);
                 var originalExists = File.Exists(candidate.OriginalPath);
                 var disabledExists = File.Exists(disabledPath);
@@ -59,6 +74,19 @@ namespace Sieve.Services
             var completedMoves = new List<PlannedMove>();
             try
             {
+                // Record disable operations before moving files so Restore can recover after a crash.
+                var pathsToDisable = managed.Where(candidate => !candidate.Load)
+                    .Select(candidate => candidate.OriginalPath)
+                    .ToList();
+                if (plannedMoves.Count > 0 && pathsToDisable.Count > 0)
+                {
+                    SettingsStore.Update(settings => settings.DisabledPaths = (settings.DisabledPaths ?? new List<string>())
+                        .Concat(pathsToDisable)
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
+                        .ToList());
+                }
+
                 foreach (var move in plannedMoves)
                 {
                     if (!File.Exists(move.Source))
@@ -103,21 +131,47 @@ namespace Sieve.Services
 
         public static IReadOnlyList<string> RestoreAllDisabled()
         {
+            lock (SelectionSync)
+                return RestoreAllDisabledLocked();
+        }
+
+        private static IReadOnlyList<string> RestoreAllDisabledLocked()
+        {
             var messages = new List<string>();
             try
             {
                 SettingsStore.Update(settings =>
                 {
                     var failed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    foreach (var originalPath in (settings.DisabledPaths ?? new List<string>()).Distinct(StringComparer.OrdinalIgnoreCase))
+                    // Older Sieve versions could move a scanned file before recording it in DisabledPaths.
+                    var scannedPaths = (settings.LastScan ?? new List<PluginCandidate>())
+                        .Where(candidate => !string.IsNullOrWhiteSpace(candidate?.OriginalPath))
+                        .Select(candidate => candidate.OriginalPath)
+                        .Where(PluginPolicy.IsManageablePath)
+                        .Where(path => File.Exists(GetDisabledPath(path)));
+                    var pathsToRestore = (settings.DisabledPaths ?? new List<string>())
+                        .Concat(scannedPaths)
+                        .Where(path => !string.IsNullOrWhiteSpace(path))
+                        .Distinct(StringComparer.OrdinalIgnoreCase);
+                    foreach (var originalPath in pathsToRestore)
                     {
                         try
                         {
                             var disabledPath = GetDisabledPath(originalPath);
-                            if (File.Exists(disabledPath) && !File.Exists(originalPath))
-                                File.Move(disabledPath, originalPath);
-                            else if (File.Exists(disabledPath) && File.Exists(originalPath))
+                            if (!File.Exists(disabledPath))
+                                continue;
+
+                            var warning = PluginPolicy.GetLoadWarning(originalPath);
+                            if (!string.IsNullOrEmpty(warning))
+                            {
+                                failed.Add(originalPath);
+                                messages.Add($"{Path.GetFileNameWithoutExtension(originalPath)} remains disabled. {warning}");
+                                continue;
+                            }
+
+                            if (File.Exists(originalPath))
                                 throw new IOException("Both the enabled and disabled files exist.");
+                            File.Move(disabledPath, originalPath);
                         }
                         catch (Exception ex)
                         {
@@ -150,7 +204,8 @@ namespace Sieve.Services
                 try
                 {
                     var disabledPath = GetDisabledPath(originalPath);
-                    if (File.Exists(disabledPath) && !File.Exists(originalPath))
+                    if (File.Exists(disabledPath) && !File.Exists(originalPath) &&
+                        string.IsNullOrEmpty(PluginPolicy.GetLoadWarning(originalPath)))
                         File.Move(disabledPath, originalPath);
                 }
                 catch (Exception ex)
