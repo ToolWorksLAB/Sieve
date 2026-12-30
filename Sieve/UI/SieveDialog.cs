@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -17,10 +18,14 @@ namespace Sieve.UI
 {
     public sealed partial class SieveDialog : Dialog
     {
+        private const int MaximumHttpHeaderBytes = 32 * 1024;
+        private const int MaximumHttpBodyBytes = 128 * 1024 * 1024;
+        private const int HttpTimeoutMilliseconds = 15000;
         private readonly PluginScanner _scanner = new PluginScanner();
         private readonly WebView _webView = new WebView();
         private readonly List<PluginCandidate> _candidates = new List<PluginCandidate>();
         private readonly object _sync = new object();
+        private readonly string _sessionToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
         private SieveSettings _settings;
         private TcpListener _server;
         private CancellationTokenSource _serverCancel;
@@ -32,12 +37,14 @@ namespace Sieve.UI
         private ScanProgressState _scanProgress = new ScanProgressState();
         private CancellationTokenSource _scanCancel;
         private DocumentAnalysisResult _documentResult;
+        private string _documentLaunchPath = string.Empty;
         private string _editingPresetName = string.Empty;
         private bool _presetEditorOpen;
         private string _detailKey = string.Empty;
         private string _detailReturnScreen = "manual";
         private string _launchLabel = "Manual";
         private string _layoutMode = string.Empty;
+        private string _packageNotice = string.Empty;
 
         public SieveDialog()
         {
@@ -54,13 +61,20 @@ namespace Sieve.UI
                 _settings.LastScanReport = "Restored old unsupported RHP entries where possible:" + Environment.NewLine + string.Join(Environment.NewLine, unsupportedRestoreMessages);
             _candidates.AddRange(_settings.LastScan ?? new List<PluginCandidate>());
             RemoveUnsupportedCachedCandidates();
+            RemoveMissingCachedCandidates();
+            _scanner.PopulateMissingAssemblyNames(_candidates);
+            _scanner.ReclassifyCachedUserObjects(_candidates);
             CanonicalizeDuplicateGroups(_candidates);
             PersistCandidates();
 
-            Closed += (_, _) => StopServer();
+            Closed += (_, _) =>
+            {
+                CloseSettingsWindow();
+                StopServer();
+            };
             Content = _webView;
             StartServer();
-            _webView.Url = new Uri(_baseUrl);
+            _webView.Url = new Uri(SessionUrl("/"));
         }
 
         private void StartServer()
@@ -108,21 +122,20 @@ namespace Sieve.UI
         {
             using (client)
             {
+                Stream stream = null;
                 try
                 {
-                    using var stream = client.GetStream();
-                    using var reader = new StreamReader(stream, Encoding.UTF8, false, 4096, true);
-                    var request = reader.ReadLine();
-                    if (string.IsNullOrWhiteSpace(request))
+                    client.ReceiveTimeout = HttpTimeoutMilliseconds;
+                    client.SendTimeout = HttpTimeoutMilliseconds;
+                    stream = new BufferedStream(client.GetStream(), 8192);
+                    var request = ReadHttpRequest(stream);
+                    if (!IsAuthorized(request.Target, request.Headers))
+                    {
+                        WriteResponse(stream, Encoding.UTF8.GetBytes("Forbidden"), "text/plain; charset=utf-8", false, "403 Forbidden");
                         return;
+                    }
 
-                    var parts = request.Split(' ');
-                    var method = parts.Length > 0 ? parts[0] : "GET";
-                    var target = parts.Length > 1 ? parts[1] : "/";
-                    var headers = ReadHeaders(reader);
-                    var body = ReadBody(stream, headers);
-
-                    if (method == "GET" && string.Equals(target.Split('?')[0], "/brand-logo.png", StringComparison.OrdinalIgnoreCase))
+                    if (request.Method == "GET" && string.Equals(request.Target.Split('?')[0], "/brand-logo.png", StringComparison.OrdinalIgnoreCase))
                     {
                         var logo = ReadBrandLogo();
                         if (logo.Length > 0)
@@ -132,9 +145,9 @@ namespace Sieve.UI
                         }
                     }
 
-                    if (method == "GET" && string.Equals(target.Split('?')[0], "/preset-icon.png", StringComparison.OrdinalIgnoreCase))
+                    if (request.Method == "GET" && string.Equals(request.Target.Split('?')[0], "/preset-icon.png", StringComparison.OrdinalIgnoreCase))
                     {
-                        var targetParts = target.Split(new[] { '?' }, 2);
+                        var targetParts = request.Target.Split(new[] { '?' }, 2);
                         var iconQuery = ParseQuery(targetParts.Length > 1 ? targetParts[1] : string.Empty);
                         var iconName = iconQuery.TryGetValue("name", out var requestedIcon) ? WebUtility.UrlDecode(requestedIcon) : string.Empty;
                         var iconBytes = ReadPresetIcon(iconName);
@@ -145,30 +158,60 @@ namespace Sieve.UI
                         }
                     }
 
-                    if (method == "GET" && string.Equals(target.Split('?')[0], "/scan-status", StringComparison.OrdinalIgnoreCase))
+                    if (request.Method == "GET" && string.Equals(request.Target.Split('?')[0], "/scan-status", StringComparison.OrdinalIgnoreCase))
                     {
                         var status = Encoding.UTF8.GetBytes(GetScanStatusJson());
                         WriteResponse(stream, status, "application/json; charset=utf-8", cache: false);
                         return;
                     }
 
-                    var response = HandleRoute(method, target, body);
+                    var response = HandleRoute(request.Method, request.Target, request.Body);
                     var bytes = Encoding.UTF8.GetBytes(response);
                     WriteResponse(stream, bytes, "text/html; charset=utf-8", cache: false);
                 }
-                catch
+                catch (InvalidDataException ex)
                 {
-                    // Keep the tiny local server alive if one request fails.
+                    TryWriteError(stream, "400 Bad Request", ex.Message);
+                }
+                catch (Exception)
+                {
+                    TryWriteError(stream, "500 Internal Server Error", "Sieve could not process the local request.");
+                }
+                finally
+                {
+                    stream?.Dispose();
                 }
             }
         }
 
-        private static void WriteResponse(Stream stream, byte[] bytes, string contentType, bool cache)
+        private void WriteResponse(Stream stream, byte[] bytes, string contentType, bool cache, string status = "200 OK")
         {
             var cacheControl = cache ? "public, max-age=3600" : "no-store";
-            var header = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: {contentType}\r\nContent-Length: {bytes.Length}\r\nCache-Control: {cacheControl}\r\nConnection: close\r\n\r\n");
+            var header = Encoding.ASCII.GetBytes(
+                $"HTTP/1.1 {status}\r\n" +
+                $"Content-Type: {contentType}\r\n" +
+                $"Content-Length: {bytes.Length}\r\n" +
+                $"Cache-Control: {cacheControl}\r\n" +
+                $"Set-Cookie: SieveSession={_sessionToken}; Path=/; HttpOnly; SameSite=Strict\r\n" +
+                "X-Content-Type-Options: nosniff\r\n" +
+                "Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'\r\n" +
+                "Connection: close\r\n\r\n");
             stream.Write(header, 0, header.Length);
             stream.Write(bytes, 0, bytes.Length);
+        }
+
+        private void TryWriteError(Stream stream, string status, string message)
+        {
+            if (stream == null || !stream.CanWrite)
+                return;
+            try
+            {
+                WriteResponse(stream, Encoding.UTF8.GetBytes(message ?? string.Empty), "text/plain; charset=utf-8", false, status);
+            }
+            catch
+            {
+                // The client may already have disconnected.
+            }
         }
 
         private static byte[] ReadBrandLogo()
@@ -200,23 +243,55 @@ namespace Sieve.UI
             }
         }
 
-        private static Dictionary<string, string> ReadHeaders(StreamReader reader)
+        private static HttpRequestData ReadHttpRequest(Stream stream)
         {
-            var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            string line;
-            while (!string.IsNullOrEmpty(line = reader.ReadLine()))
+            var headerBytes = new List<byte>(1024);
+            while (headerBytes.Count < MaximumHttpHeaderBytes)
             {
+                var value = stream.ReadByte();
+                if (value < 0)
+                    throw new InvalidDataException("The local HTTP request ended before its headers were complete.");
+                headerBytes.Add((byte)value);
+                var count = headerBytes.Count;
+                if (count >= 4 &&
+                    headerBytes[count - 4] == '\r' && headerBytes[count - 3] == '\n' &&
+                    headerBytes[count - 2] == '\r' && headerBytes[count - 1] == '\n')
+                    break;
+            }
+
+            if (headerBytes.Count >= MaximumHttpHeaderBytes)
+                throw new InvalidDataException("The local HTTP request headers are too large.");
+
+            var headerText = Encoding.ASCII.GetString(headerBytes.ToArray(), 0, headerBytes.Count - 4);
+            var lines = headerText.Split(new[] { "\r\n" }, StringSplitOptions.None);
+            if (lines.Length == 0 || lines[0].Length > 8192)
+                throw new InvalidDataException("The local HTTP request line is invalid.");
+            var requestParts = lines[0].Split(' ');
+            if (requestParts.Length < 2 ||
+                (!string.Equals(requestParts[0], "GET", StringComparison.Ordinal) &&
+                 !string.Equals(requestParts[0], "POST", StringComparison.Ordinal)))
+                throw new InvalidDataException("The local HTTP request method is unsupported.");
+
+            var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            for (var index = 1; index < lines.Length; index++)
+            {
+                var line = lines[index];
+                if (line.Length > 8192)
+                    throw new InvalidDataException("A local HTTP header is too large.");
                 var separator = line.IndexOf(':');
                 if (separator > 0)
                     headers[line.Substring(0, separator).Trim()] = line.Substring(separator + 1).Trim();
             }
-            return headers;
-        }
 
-        private static byte[] ReadBody(Stream stream, Dictionary<string, string> headers)
-        {
-            if (!headers.TryGetValue("Content-Length", out var lengthText) || !int.TryParse(lengthText, out var length) || length <= 0)
-                return Array.Empty<byte>();
+            if (headers.TryGetValue("Transfer-Encoding", out var transferEncoding) &&
+                !string.IsNullOrWhiteSpace(transferEncoding))
+                throw new InvalidDataException("Chunked local HTTP requests are unsupported.");
+            var length = 0;
+            if (headers.TryGetValue("Content-Length", out var lengthText) &&
+                (!int.TryParse(lengthText, out length) || length < 0))
+                throw new InvalidDataException("The local HTTP content length is invalid.");
+            if (length > MaximumHttpBodyBytes)
+                throw new InvalidDataException($"The local upload exceeds Sieve's {MaximumHttpBodyBytes / (1024 * 1024)} MB limit.");
 
             var body = new byte[length];
             var offset = 0;
@@ -224,10 +299,52 @@ namespace Sieve.UI
             {
                 var read = stream.Read(body, offset, length - offset);
                 if (read <= 0)
-                    break;
+                    throw new InvalidDataException("The local HTTP request body ended early.");
                 offset += read;
             }
-            return body;
+
+            return new HttpRequestData
+            {
+                Method = requestParts[0],
+                Target = requestParts[1],
+                Headers = headers,
+                Body = body
+            };
+        }
+
+        private bool IsAuthorized(string target, IReadOnlyDictionary<string, string> headers)
+        {
+            if (headers.TryGetValue("Cookie", out var cookies))
+            {
+                foreach (var cookie in cookies.Split(';'))
+                {
+                    var parts = cookie.Trim().Split(new[] { '=' }, 2);
+                    if (parts.Length == 2 && string.Equals(parts[0], "SieveSession", StringComparison.Ordinal) &&
+                        TokensMatch(parts[1], _sessionToken))
+                        return true;
+                }
+            }
+
+            var split = (target ?? string.Empty).Split(new[] { '?' }, 2);
+            var query = ParseQuery(split.Length > 1 ? split[1] : string.Empty);
+            return query.TryGetValue("session", out var session) &&
+                TokensMatch(WebUtility.UrlDecode(session), _sessionToken);
+        }
+
+        private static bool TokensMatch(string left, string right)
+        {
+            if (left == null || right == null)
+                return false;
+            var leftBytes = Encoding.UTF8.GetBytes(left);
+            var rightBytes = Encoding.UTF8.GetBytes(right);
+            return leftBytes.Length == rightBytes.Length && CryptographicOperations.FixedTimeEquals(leftBytes, rightBytes);
+        }
+
+        private string SessionUrl(string path)
+        {
+            var relative = (path ?? string.Empty).TrimStart('/');
+            var separator = relative.Contains("?", StringComparison.Ordinal) ? "&" : "?";
+            return _baseUrl + relative + separator + "session=" + WebUtility.UrlEncode(_sessionToken);
         }
 
         private string HandleRoute(string method, string target, byte[] body)
@@ -238,6 +355,12 @@ namespace Sieve.UI
 
             lock (_sync)
             {
+                if (path == "/settings-window")
+                    return RenderSettingsWindowHtml();
+
+                if (path == "/settings-action")
+                    return HandleSettingsWindowAction(query);
+
                 if (method == "POST" && path == "/document-upload")
                 {
                     var name = query.TryGetValue("name", out var uploadName) ? WebUtility.UrlDecode(uploadName) : "Dropped Grasshopper file";
@@ -267,6 +390,10 @@ namespace Sieve.UI
                         return LaunchingPage();
                     case "/history":
                         _screen = "history";
+                        break;
+                    case "/settings":
+                        ShowSettingsWindow();
+                        _screen = "home";
                         break;
                     case "/details":
                         if (query.TryGetValue("key", out var detailKey))
@@ -304,6 +431,13 @@ namespace Sieve.UI
                         ApplyDocumentLoadSet(false);
                         _screen = "preflight";
                         break;
+                    case "/document-new-preset":
+                        ApplyDocumentLoadSet(false);
+                        _screen = "manual";
+                        _editingPresetName = string.Empty;
+                        _presetEditorOpen = true;
+                        _query = string.Empty;
+                        break;
                     case "/new-preset":
                         _screen = "manual";
                         _editingPresetName = string.Empty;
@@ -312,11 +446,15 @@ namespace Sieve.UI
                         SetAll(false, false);
                         break;
                     case "/basics":
-                        LaunchBasicsFromServer();
-                        return LaunchingPage();
+                        if (LaunchBasicsFromServer())
+                            return LaunchingPage();
+                        _screen = "home";
+                        break;
                     case "/all":
-                        LaunchAllFromServer();
-                        return LaunchingPage();
+                        if (LaunchAllFromServer())
+                            return LaunchingPage();
+                        _screen = "home";
+                        break;
                     case "/enable-all":
                         SetEveryManagedPlugin(true);
                         _screen = "manual";
@@ -378,18 +516,18 @@ namespace Sieve.UI
                         _screen = "manual";
                         break;
                     case "/save-preset":
+                        var presetSaved = false;
                         if (query.TryGetValue("name", out var presetName))
                         {
                             query.TryGetValue("icon", out var presetIcon);
                             query.TryGetValue("description", out var presetDescription);
-                            SavePreset(
+                            presetSaved = SavePreset(
                                 WebUtility.UrlDecode(presetName),
                                 WebUtility.UrlDecode(presetIcon ?? string.Empty),
-                                WebUtility.UrlDecode(presetDescription ?? string.Empty),
-                                false);
+                                WebUtility.UrlDecode(presetDescription ?? string.Empty));
                         }
-                        _presetEditorOpen = false;
-                        _screen = "home";
+                        _presetEditorOpen = !presetSaved;
+                        _screen = presetSaved ? "home" : "manual";
                         break;
                     case "/edit-preset":
                         if (query.TryGetValue("name", out var editName))
@@ -412,10 +550,27 @@ namespace Sieve.UI
                             ReorderPresets(Decode(presetOrder));
                         _screen = "home";
                         break;
+                    case "/reorder-home":
+                        if (query.TryGetValue("order", out var homeOrder))
+                            ReorderHomeTiles(Decode(homeOrder));
+                        _screen = "home";
+                        break;
                     case "/import-preset":
                         ImportPresetFromServer();
                         if (!string.IsNullOrWhiteSpace(_editingPresetName))
                             BeginPresetEdit(_editingPresetName);
+                        break;
+                    case "/export-package":
+                        ExportPackageFromServer();
+                        _screen = "home";
+                        break;
+                    case "/import-package":
+                        ImportPackageFromServer();
+                        _screen = "home";
+                        break;
+                    case "/dismiss-package-notice":
+                        _packageNotice = string.Empty;
+                        _screen = "home";
                         break;
                     case "/associate-preset":
                         if (query.TryGetValue("name", out var associateName))
@@ -465,16 +620,20 @@ namespace Sieve.UI
             }
         }
 
-        private void ScanNow()
+        private bool ScanNow(bool includeAllConfiguredRoots = false)
         {
             if (_isScanning)
-                return;
+            {
+                _settings.LastScanReport = "A plugin scan is already running. Wait for it to finish before starting another scan-dependent action.";
+                return false;
+            }
 
             _isScanning = true;
             try
             {
                 var previous = _candidates.ToList();
-                var results = _scanner.ScanRoots(GetEnabledScanRoots(), null, CancellationToken.None).ToList();
+                var roots = includeAllConfiguredRoots ? GetAllConfiguredScanRoots() : GetEnabledScanRoots();
+                var results = _scanner.ScanRoots(roots, null, CancellationToken.None).ToList();
                 CanonicalizeDuplicateGroups(results);
                 _candidates.Clear();
                 _candidates.AddRange(results);
@@ -484,10 +643,13 @@ namespace Sieve.UI
                 _settings.LastScanUtc = DateTime.UtcNow.ToString("O");
                 _settings.LastScanReport = BuildScanReport(results);
                 SettingsStore.Save(_settings);
+                return true;
             }
             catch (Exception ex)
             {
                 _settings.LastScanReport = "Scan failed: " + ex.Message;
+                SettingsStore.Save(_settings);
+                return false;
             }
             finally
             {
@@ -635,11 +797,17 @@ namespace Sieve.UI
 
         private List<string> GetEnabledScanRoots()
         {
+            return GetAllConfiguredScanRoots()
+                .Where(path => !_settings.DisabledScanPaths.Contains(path, StringComparer.OrdinalIgnoreCase))
+                .ToList();
+        }
+
+        private List<string> GetAllConfiguredScanRoots()
+        {
             return _scanner.GetDefaultRootOptions()
                 .Concat(_settings.CustomPaths)
                 .Where(path => !string.IsNullOrWhiteSpace(path))
                 .Where(Directory.Exists)
-                .Where(path => !_settings.DisabledScanPaths.Contains(path, StringComparer.OrdinalIgnoreCase))
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
                 .ToList();
@@ -661,10 +829,30 @@ namespace Sieve.UI
             SettingsStore.Save(_settings);
         }
 
-        private void LaunchBasicsFromServer()
+        private bool LaunchBasicsFromServer()
         {
-            if (_candidates.Count == 0)
-                return;
+            if (_isScanning)
+            {
+                _packageNotice = "Wait for the current plugin scan to finish before launching Basics.";
+                return false;
+            }
+
+            if (LaunchTracker.IsGrasshopperLoaded())
+            {
+                Application.Instance.AsyncInvoke(() => MessageBox.Show(
+                    this,
+                    "Grasshopper has already been loaded in this Rhino session, so its component catalog cannot be reduced to native components. Restart Rhino, run Sieve before opening Grasshopper, then choose Basics.",
+                    "Restart Rhino for Basics",
+                    MessageBoxButtons.OK,
+                    MessageBoxType.Warning));
+                return false;
+            }
+
+            // Basics promises a native-only launch, so a stale cache is not safe here. Rescan
+            // every configured location (including roots hidden from the manual scan view) to
+            // catch newly installed versions and user objects before Grasshopper starts.
+            if (!ScanNow(includeAllConfiguredRoots: true))
+                return false;
 
             foreach (var candidate in _candidates)
                 candidate.Load = false;
@@ -672,31 +860,49 @@ namespace Sieve.UI
             _launchLabel = "Basics";
             PersistCandidates();
             LaunchFromServer();
+            return true;
         }
 
-        private void LaunchAllFromServer()
+        private bool LaunchAllFromServer()
         {
-            if (_candidates.Count == 0)
-                ScanNow();
+            if (_isScanning)
+            {
+                _packageNotice = "Wait for the current plugin scan to finish before launching all plugins.";
+                return false;
+            }
+            if (_candidates.Count == 0 && !ScanNow())
+                return false;
 
             SetEveryManagedPlugin(true);
             _launchLabel = "All plugins";
             LaunchFromServer();
+            return true;
         }
 
-        private void LaunchFromServer()
+        private void LaunchFromServer(string grasshopperDocumentPath = "")
         {
             var candidates = _candidates.ToList();
             Application.Instance.AsyncInvoke(() =>
             {
                 var errors = PluginGate.ApplySelection(candidates);
                 if (errors.Count > 0)
+                {
                     MessageBox.Show(this, string.Join(Environment.NewLine, errors), "Some plugins could not be toggled", MessageBoxButtons.OK, MessageBoxType.Warning);
+                    _webView.Url = new Uri(SessionUrl("/preflight"));
+                    return;
+                }
 
-                var launchError = PluginGate.QueueGrasshopperLaunch(_launchLabel, candidates.Count(candidate => candidate.Load));
+                _settings = SettingsStore.Load();
+                NormalizeSettings();
+
+                var launchError = PluginGate.QueueGrasshopperLaunch(
+                    _launchLabel,
+                    candidates.Count(candidate => candidate.Load),
+                    grasshopperDocumentPath);
                 if (!string.IsNullOrWhiteSpace(launchError))
                 {
                     MessageBox.Show(this, launchError, "Grasshopper could not start", MessageBoxButtons.OK, MessageBoxType.Warning);
+                    _webView.Url = new Uri(SessionUrl("/preflight"));
                     return;
                 }
 
@@ -740,7 +946,16 @@ namespace Sieve.UI
 
             wait.Wait();
             if (!string.IsNullOrWhiteSpace(selected) && File.Exists(selected))
-                AnalyzeDocument(Path.GetFileName(selected), File.ReadAllBytes(selected), selected);
+            {
+                var file = new FileInfo(selected);
+                if (file.Length > GrasshopperDocumentAnalyzer.MaximumDocumentBytes)
+                    SetDocumentAnalysisError(
+                        Path.GetFileName(selected),
+                        selected,
+                        $"The Grasshopper document exceeds Sieve's {GrasshopperDocumentAnalyzer.MaximumDocumentBytes / (1024 * 1024)} MB analysis limit.");
+                else
+                    AnalyzeDocument(Path.GetFileName(selected), File.ReadAllBytes(selected), selected);
+            }
         }
 
         private void AnalyzeDocument(string fileName, byte[] bytes, string sourcePath = "")
@@ -749,8 +964,59 @@ namespace Sieve.UI
                 ScanNow();
 
             var analyzer = new GrasshopperDocumentAnalyzer();
-            _documentResult = analyzer.Analyze(fileName, bytes, _candidates);
+            try
+            {
+                _documentResult = analyzer.Analyze(fileName, bytes, _candidates);
+            }
+            catch (Exception ex)
+            {
+                SetDocumentAnalysisError(fileName, sourcePath, "Sieve could not safely analyze this file: " + ex.Message);
+                return;
+            }
             _documentResult.SourcePath = sourcePath ?? string.Empty;
+            try
+            {
+                _documentLaunchPath = PrepareDocumentLaunchPath(fileName, bytes, sourcePath);
+            }
+            catch (Exception ex)
+            {
+                _documentLaunchPath = string.Empty;
+                _documentResult.Notes.Add("Sieve could not prepare this file for launch: " + ex.Message);
+            }
+        }
+
+        private void SetDocumentAnalysisError(string fileName, string sourcePath, string message)
+        {
+            _documentResult = new DocumentAnalysisResult
+            {
+                FileName = fileName ?? string.Empty,
+                SourcePath = sourcePath ?? string.Empty,
+                Notes = new List<string> { message ?? "The document could not be analyzed." }
+            };
+            _documentLaunchPath = string.Empty;
+        }
+
+        private static string PrepareDocumentLaunchPath(string fileName, byte[] bytes, string sourcePath)
+        {
+            if (!string.IsNullOrWhiteSpace(sourcePath) && File.Exists(sourcePath))
+                return Path.GetFullPath(sourcePath);
+
+            var safeName = SafeFileName(Path.GetFileName(fileName ?? string.Empty));
+            var extension = Path.GetExtension(safeName);
+            if (!string.Equals(extension, ".gh", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(extension, ".ghx", StringComparison.OrdinalIgnoreCase))
+            {
+                extension = ".gh";
+            }
+
+            var stem = Path.GetFileNameWithoutExtension(safeName);
+            if (string.IsNullOrWhiteSpace(stem))
+                stem = "Grasshopper-document";
+            var cacheDirectory = Path.Combine(Path.GetTempPath(), "Sieve", "DocumentLaunch");
+            Directory.CreateDirectory(cacheDirectory);
+            var cachedPath = Path.Combine(cacheDirectory, stem + "-" + Guid.NewGuid().ToString("N") + extension);
+            File.WriteAllBytes(cachedPath, bytes ?? Array.Empty<byte>());
+            return cachedPath;
         }
 
         private void ApplyDocumentLoadSet(bool launch)
@@ -786,7 +1052,7 @@ namespace Sieve.UI
             PersistCandidates();
             _launchLabel = "Document / " + _documentResult.FileName;
             if (launch)
-                LaunchFromServer();
+                LaunchFromServer(_documentLaunchPath);
         }
 
         private string RenderHtml()
@@ -801,15 +1067,19 @@ namespace Sieve.UI
                 : _screen == "history" ? RenderHistory()
                 : _screen == "details" ? RenderPluginDetails()
                 : RenderHome();
+            var emptyLibraryPrompt = _screen == "home" && _candidates.Count == 0
+                ? RenderEmptyLibraryPrompt()
+                : string.Empty;
             return $@"<!doctype html>
 <html>
 <head>
   <meta charset='utf-8'>
   <meta name='viewport' content='width=device-width, initial-scale=1'>
-  <style>{Css()}{IconCss()}{PluginIconCss()}{FeatureCss()}{PluginDetailCss()}{ScanWorkflowCss()}{ScanWorkflowLayerCss()}{HomeCss()}{PresetMenuCss()}{ManualRedesignCss()}{GridCardCss()}{DenseLayoutCss()}{StartupLayoutCss()}{PresetEditorCss()}{PresetEditorLayerCss()}</style>
+  <style>{Css()}{IconCss()}{PluginIconCss()}{FeatureCss()}{PluginDetailCss()}{ScanWorkflowCss()}{ScanWorkflowLayerCss()}{HomeCss()}{PresetMenuCss()}{ManualRedesignCss()}{GridCardCss()}{DenseLayoutCss()}{StartupLayoutCss()}{EmptyLibraryPromptCss()}{BenchmarkCss()}{HistoryCss()}{WorkspaceMenuCss()}{PresetEditorCss()}{PresetEditorLayerCss()}</style>
 </head>
 <body>
   {body}
+  {emptyLibraryPrompt}
   <script>
     function go(path) {{ window.location.href = path; }}
     function savePreset() {{
@@ -947,51 +1217,161 @@ namespace Sieve.UI
       if (input) input.addEventListener('change', function() {{ if (input.files.length > 0) uploadDocument(input.files[0]); }});
     }}
     wireDropZone();
-    function wirePresetReorder() {{
+    function wireHomeReorder() {{
       const strip = document.querySelector('.home-scroll');
       if (!strip) return;
-      let dragging = null;
-      let suppressClick = false;
-      strip.querySelectorAll('.preset-home[data-preset]').forEach(function(tile) {{
-        tile.addEventListener('dragstart', function(event) {{
-          if (event.target.closest('.preset-menu')) {{ event.preventDefault(); return; }}
-          dragging = tile;
-          suppressClick = true;
-          tile.classList.add('dragging');
-          event.dataTransfer.effectAllowed = 'move';
-          event.dataTransfer.setData('text/plain', tile.dataset.preset || 'preset');
+      const main = strip.closest('.home-main');
+      const done = document.getElementById('homeReorderDone');
+      const items = function() {{ return Array.from(strip.querySelectorAll('.home-reorder-item[data-home-key]')); }};
+      let editing = false;
+      let pressed = null;
+      let pointerId = null;
+      let holdTimer = 0;
+      let startX = 0;
+      let startY = 0;
+      let suppressClickUntil = 0;
+
+      const enterEditing = function(tile) {{
+        editing = true;
+        main.classList.add('home-reorder-active');
+        strip.classList.add('home-reordering');
+        strip.querySelectorAll('.preset-menu[open]').forEach(function(menu) {{ menu.removeAttribute('open'); }});
+        if (tile) tile.classList.add('home-reorder-dragging');
+      }};
+      const stopDragging = function() {{
+        if (pressed) pressed.classList.remove('home-reorder-dragging');
+        pressed = null;
+        pointerId = null;
+      }};
+      const leaveEditing = function() {{
+        editing = false;
+        window.clearTimeout(holdTimer);
+        stopDragging();
+        main.classList.remove('home-reorder-active');
+        strip.classList.remove('home-reordering');
+      }};
+      const saveOrder = function() {{
+        const keys = items().map(function(tile) {{ return tile.dataset.homeKey || ''; }});
+        const bytes = new TextEncoder().encode(keys.join('\n'));
+        let binary = '';
+        bytes.forEach(function(value) {{ binary += String.fromCharCode(value); }});
+        fetch('/reorder-home?order=' + encodeURIComponent(btoa(binary)), {{ cache: 'no-store' }});
+      }};
+      const animateSwap = function(previousPositions) {{
+        items().forEach(function(tile) {{
+          if (tile === pressed || !tile.animate || !previousPositions.has(tile)) return;
+          const previousLeft = previousPositions.get(tile);
+          const currentLeft = tile.getBoundingClientRect().left;
+          const distance = previousLeft - currentLeft;
+          if (Math.abs(distance) < 1) return;
+          if (tile._sieveSwapAnimation) tile._sieveSwapAnimation.cancel();
+          tile._sieveSwapAnimation = tile.animate(
+            [{{ translate: distance + 'px 0px' }}, {{ translate: '0px 0px' }}],
+            {{ duration: 210, easing: 'cubic-bezier(.2,.82,.24,1)' }});
         }});
-        tile.addEventListener('dragend', function() {{
-          tile.classList.remove('dragging');
-          dragging = null;
-          const names = Array.from(strip.querySelectorAll('.preset-home[data-preset]')).map(function(item) {{ return item.dataset.preset || ''; }});
-          const bytes = new TextEncoder().encode(names.join('\n'));
-          let binary = '';
-          bytes.forEach(function(value) {{ binary += String.fromCharCode(value); }});
-          fetch('/reorder-presets?order=' + encodeURIComponent(btoa(binary)), {{ cache: 'no-store' }});
-          setTimeout(function() {{ suppressClick = false; }}, 0);
-        }});
-      }});
-      strip.addEventListener('dragover', function(event) {{
-        if (!dragging) return;
-        event.preventDefault();
+      }};
+      const movePressedTile = function(clientX) {{
+        if (!pressed) return;
         const bounds = strip.getBoundingClientRect();
-        if (event.clientX < bounds.left + 36) strip.scrollLeft -= 18;
-        if (event.clientX > bounds.right - 36) strip.scrollLeft += 18;
-        const target = event.target.closest('.preset-home[data-preset]');
-        if (!target || target === dragging) return;
-        const box = target.getBoundingClientRect();
-        const after = event.clientX > box.left + box.width / 2;
-        strip.insertBefore(dragging, after ? target.nextSibling : target);
+        if (clientX < bounds.left + 42) strip.scrollLeft -= 16;
+        if (clientX > bounds.right - 42) strip.scrollLeft += 16;
+        const siblings = items().filter(function(tile) {{ return tile !== pressed; }});
+        let before = null;
+        for (let index = 0; index < siblings.length; index += 1) {{
+          const box = siblings[index].getBoundingClientRect();
+          if (clientX < box.left + box.width / 2) {{
+            before = siblings[index];
+            break;
+          }}
+        }}
+        if (before === pressed.nextElementSibling || (!before && pressed === strip.lastElementChild))
+          return;
+        const previousPositions = new Map();
+        items().forEach(function(tile) {{
+          if (tile !== pressed) previousPositions.set(tile, tile.getBoundingClientRect().left);
+        }});
+        strip.insertBefore(pressed, before);
+        animateSwap(previousPositions);
+      }};
+
+      items().forEach(function(tile) {{
+        tile.setAttribute('draggable', 'false');
+        tile.querySelectorAll('a,img').forEach(function(element) {{
+          element.setAttribute('draggable', 'false');
+        }});
+        tile.addEventListener('dragstart', function(event) {{
+          event.preventDefault();
+        }});
+        tile.addEventListener('pointerdown', function(event) {{
+          if (event.button !== undefined && event.button !== 0) return;
+          if (event.target.closest('.preset-menu')) return;
+          window.clearTimeout(holdTimer);
+          pressed = tile;
+          pointerId = event.pointerId;
+          startX = event.clientX;
+          startY = event.clientY;
+          if (editing) {{
+            tile.classList.add('home-reorder-dragging');
+            event.preventDefault();
+            return;
+          }}
+          holdTimer = window.setTimeout(function() {{
+            suppressClickUntil = Date.now() + 500;
+            enterEditing(tile);
+          }}, 480);
+        }});
+        tile.addEventListener('contextmenu', function(event) {{
+          if (editing || pressed === tile) event.preventDefault();
+        }});
       }});
-      strip.addEventListener('drop', function(event) {{ event.preventDefault(); }});
-      strip.addEventListener('click', function(event) {{
-        if (!suppressClick) return;
+
+      document.addEventListener('pointermove', function(event) {{
+        if (!pressed || (pointerId !== null && event.pointerId !== pointerId)) return;
+        if (!editing) {{
+          if (Math.abs(event.clientX - startX) > 8 || Math.abs(event.clientY - startY) > 8) {{
+            window.clearTimeout(holdTimer);
+            pressed = null;
+            pointerId = null;
+          }}
+          return;
+        }}
         event.preventDefault();
-        event.stopPropagation();
+        movePressedTile(event.clientX);
+      }}, {{ capture: true, passive: false }});
+
+      const finishPointer = function(event) {{
+        window.clearTimeout(holdTimer);
+        if (!pressed || (pointerId !== null && event.pointerId !== pointerId)) return;
+        if (editing) {{
+          suppressClickUntil = Date.now() + 350;
+          saveOrder();
+          stopDragging();
+          event.preventDefault();
+        }} else {{
+          pressed = null;
+          pointerId = null;
+        }}
+      }};
+      document.addEventListener('pointerup', finishPointer, {{ capture: true, passive: false }});
+      document.addEventListener('pointercancel', finishPointer, {{ capture: true, passive: false }});
+
+      strip.addEventListener('click', function(event) {{
+        if (!editing && Date.now() > suppressClickUntil) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }}, true);
+      if (done) {{
+        done.addEventListener('click', function(event) {{
+          event.preventDefault();
+          event.stopPropagation();
+          leaveEditing();
+        }});
+      }}
+      document.addEventListener('keydown', function(event) {{
+        if (editing && event.key === 'Escape') leaveEditing();
       }});
     }}
-    wirePresetReorder();
+    wireHomeReorder();
     function togglePlugin(link) {{
       if (!link || link.dataset.busy === '1') return;
       link.dataset.busy = '1';
@@ -1068,13 +1448,19 @@ namespace Sieve.UI
 
         private void ResizeForCurrentScreen()
         {
-            var mode = _screen == "home" ? "home" : "workspace";
+            var mode = _screen == "home" ? "home"
+                : _screen == "history" ? "history"
+                : "workspace";
             if (string.Equals(_layoutMode, mode, StringComparison.Ordinal))
                 return;
 
             _layoutMode = mode;
-            var size = mode == "home" ? new Size(920, 320) : new Size(1180, 610);
-            var minimum = mode == "home" ? new Size(860, 300) : new Size(940, 500);
+            var size = mode == "home" ? new Size(920, 320)
+                : mode == "history" ? new Size(1120, 460)
+                : new Size(1180, 610);
+            var minimum = mode == "home" ? new Size(860, 300)
+                : mode == "history" ? new Size(760, 350)
+                : new Size(940, 500);
             Application.Instance.AsyncInvoke(() =>
             {
                 MinimumSize = minimum;
@@ -1086,14 +1472,56 @@ namespace Sieve.UI
         {
             var groups = BuildGroups();
             var enabled = groups.Count(group => group.Load);
-            var presetButtons = _settings.Presets.Count == 0
-                ? "<a class='home-tile disabled' href='/new-preset'><span>Preset</span><strong>No preset</strong><em>Create one with +</em><span class='tile-hover'>No saved plugin set yet.</span></a>"
-                : string.Join("", _settings.Presets.Select(preset => $@"<div class='home-tile preset-home' draggable='true' data-preset='{Attr(preset.Name)}'>
-  <a class='home-tile-main' href='/apply-preset?name={Url(preset.Name)}&launch=1'><span>Preset</span>{PresetIconMarkup(PresetIcon(preset))}<strong>{H(preset.Name)}</strong><em>{H(FirstNonEmpty(preset.Description, preset.PluginPaths.Count + " plugins"))}</em><span class='tile-hover'>{H(HomeHoverText(preset.PluginPaths.Select(path => _candidates.FirstOrDefault(candidate => string.Equals(candidate.OriginalPath, path, StringComparison.OrdinalIgnoreCase))?.Name ?? Path.GetFileNameWithoutExtension(path)), "No managed plugins"))}</span></a>
+            var tiles = new List<HomeMenuTile>
+            {
+                new HomeMenuTile
+                {
+                    Key = "builtin:basics",
+                    Markup = @"<a class='home-tile home-reorder-item fill' data-home-key='builtin:basics' href='/basics'><strong>Basics</strong><em>Native Grasshopper only</em></a>"
+                },
+                new HomeMenuTile
+                {
+                    Key = "builtin:all",
+                    Markup = "<a class='home-tile home-reorder-item' data-home-key='builtin:all' href='/all'><strong>All Plugins</strong><em>Enable every managed plugin</em></a>"
+                }
+            };
+            if (_settings.Presets.Count == 0)
+            {
+                tiles.Add(new HomeMenuTile
+                {
+                    Key = "action:no-preset",
+                    Markup = "<a class='home-tile home-reorder-item disabled' data-home-key='action:no-preset' href='/new-preset'><strong>No preset</strong><em>Create one with +</em></a>"
+                });
+            }
+            else
+            {
+                foreach (var preset in _settings.Presets)
+                {
+                    var key = HomePresetKey(preset);
+                    tiles.Add(new HomeMenuTile
+                    {
+                        Key = key,
+                        Markup = $@"<div class='home-tile home-reorder-item preset-home' data-home-key='{Attr(key)}' data-preset='{Attr(preset.Name)}'>
+  <a class='home-tile-main' href='/apply-preset?name={Url(preset.Name)}&launch=1'>{PresetIconMarkup(PresetIcon(preset))}<strong>{H(preset.Name)}</strong><em>{H(FirstNonEmpty(preset.Description, preset.PluginPaths.Count + " plugins"))}</em></a>
   <details class='preset-menu'><summary title='Preset actions' aria-label='Preset actions'>&#8942;</summary><div><a href='/edit-preset?name={Url(preset.Name)}'>Edit</a><a href='/export-preset?name={Url(preset.Name)}'>Export</a><a href='/delete-preset?name={Url(preset.Name)}'>Delete</a></div></details>
-</div>"));
-            var allPluginNames = groups.Select(group => group.Name);
-            var activePluginNames = groups.Where(group => group.Load).Select(group => group.Name);
+</div>"
+                    });
+                }
+            }
+            tiles.Add(new HomeMenuTile
+            {
+                Key = "action:new-preset",
+                Markup = "<a class='home-tile home-reorder-item plus' data-home-key='action:new-preset' href='/new-preset'><strong>+</strong><em>Make preset</em></a>"
+            });
+            tiles.Add(new HomeMenuTile
+            {
+                Key = "action:document",
+                Markup = "<a class='home-tile home-reorder-item document-home' data-home-key='action:document' href='/document'><strong>Open File</strong><em>Analyze required plugins</em></a>"
+            });
+            var tileMarkup = string.Join("", OrderHomeTiles(tiles).Select(tile => tile.Markup));
+            var packageNotice = string.IsNullOrWhiteSpace(_packageNotice)
+                ? string.Empty
+                : $"<div class='package-notice'><span>{H(_packageNotice)}</span><a href='/dismiss-package-notice' aria-label='Dismiss'>&times;</a></div>";
 
             return $@"
 <div class='home'>
@@ -1101,38 +1529,66 @@ namespace Sieve.UI
   <header class='home-head'>
     <div class='home-meta'>{groups.Count} unique / {enabled} active / {ScanAge()}</div>
   </header>
+  {packageNotice}
   <main class='home-main'>
     <div class='home-grid home-scroll'>
-      <a class='home-tile fill' href='/basics'><span>01</span><strong>Basics</strong><em>Native Grasshopper only</em><span class='tile-hover'>Grasshopper native components only.</span></a>
-      <a class='home-tile' href='/all'><span>All</span><strong>All Plugins</strong><em>Enable every managed plugin</em><span class='tile-hover'>{H(HomeHoverText(allPluginNames, "No scanned plugins"))}</span></a>
-      {presetButtons}
-      <a class='home-tile plus' href='/new-preset'><span>02</span><strong>+</strong><em>Make preset</em><span class='tile-hover'>{H(HomeHoverText(activePluginNames, "Start with an empty selection"))}</span></a>
-      <a class='home-tile document-home' href='/document'><span>GH</span><strong>Open File</strong><em>Analyze required plugins</em><span class='tile-hover'>Reads the plugin requirements from a Grasshopper document.</span></a>
+      {tileMarkup}
     </div>
+    <button class='home-reorder-done' id='homeReorderDone' type='button'>Done</button>
     <a class='manual-selection' href='/manual'><span><strong>Manual selection</strong><em>Choose plugins individually</em></span><b aria-hidden='true'>&#8594;</b></a>
   </main>
   <footer class='home-foot'>
-    <a href='{(_isScanning ? "/scan-progress" : "/scan")}'>{(_isScanning ? "View scan" : "Refresh scan")}</a>
-    <a href='/history'>Launch history</a>
-    <a href='/import-preset'>Import preset</a>
-    <a href='/restore'>Restore disabled files</a>
+    <a class='settings-trigger' href='/settings'><span aria-hidden='true'>&#9881;</span> Settings</a>
   </footer>
 </div>";
         }
 
-        private static string HomeHoverText(IEnumerable<string> pluginNames, string fallback)
+        private static string RenderEmptyLibraryPrompt()
         {
-            var names = (pluginNames ?? Enumerable.Empty<string>())
-                .Where(name => !string.IsNullOrWhiteSpace(name))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
-                .ToList();
-            if (names.Count == 0)
-                return fallback;
+            return @"
+<div class='empty-library-layer' role='dialog' aria-modal='true' aria-labelledby='emptyLibraryTitle' aria-describedby='emptyLibraryDescription'>
+  <section class='empty-library-card'>
+    <div class='empty-library-mark' aria-hidden='true'><span></span><span></span><span></span></div>
+    <div class='empty-library-copy'>
+      <span class='empty-library-kicker'>First setup</span>
+      <h1 id='emptyLibraryTitle'>No plug-ins found yet</h1>
+      <p id='emptyLibraryDescription'>Scan this computer for Grasshopper plug-ins, or import a Sieve package from another setup.</p>
+    </div>
+    <div class='empty-library-actions'>
+      <a class='empty-library-action primary' href='/scan'>
+        <span>Scan</span>
+        <em>Find installed plug-ins</em>
+        <b aria-hidden='true'>&#8594;</b>
+      </a>
+      <a class='empty-library-action' href='/import-package'>
+        <span>Import</span>
+        <em>Open a Sieve package</em>
+        <b aria-hidden='true'>&#8593;</b>
+      </a>
+    </div>
+  </section>
+</div>";
+        }
 
-            var visible = names.Take(6).ToList();
-            var suffix = names.Count > visible.Count ? $" +{names.Count - visible.Count} more" : string.Empty;
-            return string.Join(" / ", visible) + suffix;
+        private List<HomeMenuTile> OrderHomeTiles(IReadOnlyCollection<HomeMenuTile> tiles)
+        {
+            var byKey = tiles.ToDictionary(tile => tile.Key, StringComparer.OrdinalIgnoreCase);
+            var ordered = new List<HomeMenuTile>();
+            foreach (var key in _settings.HomeTileOrder)
+            {
+                if (byKey.TryGetValue(key, out var tile))
+                {
+                    ordered.Add(tile);
+                    byKey.Remove(key);
+                }
+            }
+            ordered.AddRange(tiles.Where(tile => byKey.ContainsKey(tile.Key)));
+            return ordered;
+        }
+
+        private static string HomePresetKey(SievePreset preset)
+        {
+            return "preset:" + preset.Id;
         }
 
         private string RenderDocument()
@@ -1146,6 +1602,14 @@ namespace Sieve.UI
                 ? string.Empty
                 : $"<details class='review' open><summary>Notes</summary><pre>{H(string.Join(Environment.NewLine, result.Notes))}</pre></details>";
             var title = result == null ? "Document" : $"Document / {H(result.FileName)}";
+            var compatibility = result == null ? string.Empty : RenderCompatibility(result);
+            var canCreateLoadSet = result != null && result.Matches.Count > 0;
+            var loadSetActions = canCreateLoadSet
+                ? $@"<footer class='workspace-panel-footer document-actions'>
+    <span>{result.Matches.Count} {(result.Matches.Count == 1 ? "requirement" : "requirements")} detected</span>
+    <div><a href='/document-new-preset'>New preset</a><a href='/document-load'>Load set</a><a href='/document-preflight'>Preflight</a><a class='primary' href='/document-load?launch=1'>Load + launch</a></div>
+  </footer>"
+                : string.Empty;
 
             var recommendation = recommendedPreset == null
                 ? string.Empty
@@ -1155,40 +1619,71 @@ namespace Sieve.UI
                 : $"<details class='review'><summary>Associate this document folder</summary><div class='association-list'>{string.Join("", _settings.Presets.Select(preset => $"<a href='/associate-document-preset?name={Url(preset.Name)}'>{PresetIconMarkup(PresetIcon(preset))}{H(preset.Name)}</a>"))}</div></details>";
 
             return $@"
-<div class='manual'>
-  <header class='manual-head'>
-    <div>
-      <a class='back' href='/home'>Back</a>
-      <h1>{title}</h1>
-      <div class='manual-meta'>Scan a .gh or .ghx file, including component signatures inside clusters.</div>
-    </div>
-    <div class='manual-actions'>
-      <a href='/choose-document'>Choose file</a>
-      <a class='fill' href='/document-load'>Load set</a>
-      <a href='/document-preflight'>Preflight</a>
-      <a class='fill' href='/document-load?launch=1'>Load + launch</a>
-    </div>
+<div class='workspace-page document-page'>
+  <header class='history-head workspace-head'>
+    <a class='history-back' href='/home' title='Back' aria-label='Back'>&#8592;</a>
+    <div class='history-title'><h1>{title}</h1><div class='manual-meta'>Scan a .gh or .ghx file, including component signatures inside clusters.</div></div>
   </header>
-  <section id='dropZone' class='drop-zone'>
-    <strong>Drop Grasshopper file here</strong>
-    <span>.gh / .ghx document analysis</span>
-    <input id='fileInput' type='file' accept='.gh,.ghx'>
+  <main class='workspace-body'>
+  <section class='benchmark workspace-panel document-workspace-panel'>
+    <header class='benchmark-head'><div><span>Document analysis</span><strong>Grasshopper requirements</strong><em>Inspect required plug-ins and match them against the current Sieve scan.</em></div></header>
+    <div class='document-panel-scroll'>
+      {compatibility}
+      <section id='dropZone' class='drop-zone'>
+        <strong>Drop Grasshopper file here</strong>
+        <span>.gh / .ghx document analysis</span>
+        <input id='fileInput' type='file' accept='.gh,.ghx'>
+      </section>
+      <div class='benchmark-ranking document-table'>
+        <table><thead><tr><th>Status</th><th>Required</th><th>Requested version</th><th>Using</th><th>Note</th></tr></thead><tbody>{rows}</tbody></table>
+      </div>
+      {recommendation}
+      {association}
+      {notes}
+    </div>
+    {loadSetActions}
   </section>
-  <div class='table-wrap document-table'>
-    <table><thead><tr><th>Status</th><th>Required</th><th>Requested version</th><th>Using</th><th>Note</th></tr></thead><tbody>{rows}</tbody></table>
-  </div>
-  {recommendation}
-  {association}
-  {notes}
+  </main>
 </div>";
+        }
+
+        private static string RenderCompatibility(DocumentAnalysisResult result)
+        {
+            var summary = DocumentCompatibilitySummary.From(result);
+            var tone = summary.State == DocumentCompatibilityState.Missing
+                ? "missing"
+                : summary.State == DocumentCompatibilityState.Review
+                    ? "review"
+                    : summary.State == DocumentCompatibilityState.NoRequirements
+                        ? "unknown"
+                        : "ready";
+
+            return $@"
+<section class='compatibility compatibility-{tone}' aria-label='Compatibility'>
+  <div class='compatibility-status'>
+    <span>Compatibility</span>
+    <strong>{H(summary.Label)}</strong>
+    <em>{H(summary.Description)}</em>
+  </div>
+  <div class='compatibility-counts'>
+    <div><strong>{summary.MatchedCount}</strong><span>Matched</span></div>
+    <div><strong>{summary.ClosestCount}</strong><span>Alternatives</span></div>
+    <div><strong>{summary.MissingCount}</strong><span>Missing</span></div>
+  </div>
+</section>";
         }
 
         private string RenderDocumentMatch(DocumentPluginMatch match)
         {
             var candidate = match.Candidate;
             var usingText = candidate == null ? "" : $"{candidate.Name} / {candidate.Version} / {CompactPath(candidate.OriginalPath)}";
+            var rowClass = match.Status == "Missing"
+                ? "missing blocked"
+                : match.Status == "Closest"
+                    ? "closest enabled"
+                    : "matched enabled";
             return $@"
-<tr class='{(match.Status == "Missing" ? "blocked" : "enabled")}'>
+<tr class='{rowClass}'>
   <td>{H(match.Status)}</td>
   <td><strong>{H(match.Requirement.Name)}</strong></td>
   <td>{H(match.Requirement.Version)}</td>
@@ -1303,32 +1798,36 @@ namespace Sieve.UI
                 : RenderPluginGrid(visibleGroups);
 
             return $@"
-<div class='manual'>
-  <header class='manual-head'>
-    <div class='manual-heading'>
-      <a class='back' href='/home'>Back</a>
-      <div class='manual-title-row'>
-        <div><h1>Manual selection</h1><div class='manual-meta'>{enabled} active / {groups.Count} unique / {_candidates.Count} files / {duplicateGroups} duplicate groups / {ScanAge()}</div></div>
-      </div>
-    </div>
-    <div class='manual-actions'>
-      <a class='fill' href='{(_isScanning ? "/scan-progress" : "/scan")}'>{(_isScanning ? "View scan" : "Scan")}</a>
-    </div>
+<div class='workspace-page manual-selection-page'>
+  <header class='history-head workspace-head'>
+    <a class='history-back' href='/home' title='Back' aria-label='Back'>&#8592;</a>
+    <div class='history-title'><h1>Manual selection</h1><div class='manual-meta'>Choose managed Grasshopper plug-ins individually.</div></div>
   </header>
-  <section class='controls'>
-    <form class='search' onsubmit='applySearch(); return false'><input id='searchBox' type='search' value='{Attr(_query)}' placeholder='Search plugin, version, path'><button type='submit'>Search</button></form>
-    <a class='{(_showOnlyDuplicates ? "active" : "")}' href='/filter?dupes={(_showOnlyDuplicates ? "0" : "1")}&q={Url(_query)}'>Duplicates</a>
-    <a href='/add-path'>Add path</a>
-    <div class='view-switch' aria-label='Plugin view'><a class='{(_settings.PluginViewMode == "grid" ? "active" : "")}' href='/view?mode=grid' title='Grid view'>Grid</a><a class='{(_settings.PluginViewMode == "list" ? "active" : "")}' href='/view?mode=list' title='List view'>List</a></div>
+  <main class='workspace-body'>
+  <section class='benchmark workspace-panel manual-workspace-panel'>
+    <header class='benchmark-head'>
+      <div><span>Plugin selection</span><strong>Managed plug-ins</strong><em>{enabled} active / {groups.Count} unique / {_candidates.Count} files / {duplicateGroups} duplicate groups / {ScanAge()}</em></div>
+      <a href='{(_isScanning ? "/scan-progress" : "/scan")}'>{(_isScanning ? "View scan" : "Scan plug-ins")}</a>
+    </header>
+    <section class='controls'>
+      <form class='search' onsubmit='applySearch(); return false'><input id='searchBox' type='search' value='{Attr(_query)}' placeholder='Search plugin, version, path'><button type='submit'>Search</button></form>
+      <a class='{(_showOnlyDuplicates ? "active" : "")}' href='/filter?dupes={(_showOnlyDuplicates ? "0" : "1")}&q={Url(_query)}'>Duplicates</a>
+      <a href='/add-path'>Add path</a>
+      <div class='view-switch' aria-label='Plugin view'><a class='{(_settings.PluginViewMode == "grid" ? "active" : "")}' href='/view?mode=grid' title='Grid view'>Grid</a><a class='{(_settings.PluginViewMode == "list" ? "active" : "")}' href='/view?mode=list' title='List view'>List</a></div>
+    </section>
+    <div class='manual-plugin-region {(_settings.PluginViewMode == "list" ? "list-region" : "grid-region")}'>{pluginView}</div>
+    <details class='review workspace-review'>
+      <summary>Scan review</summary>
+      <pre>{H(_settings.LastScanReport)}</pre>
+      {RenderScanChanges()}
+      <div class='paths'>{RenderPaths()}</div>
+    </details>
+    <footer class='workspace-panel-footer'>
+      <span>{enabled} active {(enabled == 1 ? "plug-in" : "plug-ins")}</span>
+      <div><a class='primary' href='/launch'>Launch selected</a></div>
+    </footer>
   </section>
-  {pluginView}
-  <details class='review'>
-    <summary>Scan review</summary>
-    <pre>{H(_settings.LastScanReport)}</pre>
-    {RenderScanChanges()}
-    <div class='paths'>{RenderPaths()}</div>
-  </details>
-  <a class='manual-launch' href='/launch'>Launch selected</a>
+  </main>
 </div>";
         }
 
@@ -1346,17 +1845,14 @@ namespace Sieve.UI
 
             return $@"
 <div class='preset-editor'>
-  <header class='preset-editor-head'>
-    <div class='preset-editor-heading'>
-      <a class='preset-editor-back' href='/home' title='Back' aria-label='Back'>&#8592;</a>
-      <div><h1>{(editingPreset == null ? "Create preset" : "Edit preset")}</h1><span>Preset editor</span></div>
-    </div>
+  <header class='preset-editor-head history-head'>
+    <a class='history-back' href='/home' title='Back' aria-label='Back'>&#8592;</a>
+    <div class='history-title'><h1>{(editingPreset == null ? "Create preset" : "Edit preset")}</h1><div class='manual-meta'>Preset editor</div></div>
     <div class='preset-editor-actions'><span data-preset-count>{enabled} {(enabled == 1 ? "plugin" : "plugins")}</span><button type='button' onclick='savePreset()'>{(editingPreset == null ? "Save preset" : "Update preset")}</button></div>
   </header>
   <section class='preset-editor-identity'>
     <input id='presetIcon' type='hidden' value='{Attr(presetIcon)}'>
     <article class='preset-live-tile'>
-      <span>Preset</span>
       <div class='preset-live-icon-control'>
         <button id='presetIconPreview' class='preset-live-icon' type='button' title='Choose preset icon' aria-label='Choose preset icon' aria-expanded='false' onclick='togglePresetIconPicker(event)'>{PresetIconMarkup(presetIcon)}</button>
         <div id='editorIconPopover' class='editor-icon-popover hidden' role='dialog' aria-label='Choose preset icon'>{RenderIconOptions(presetIcon)}</div>
@@ -1729,11 +2225,14 @@ namespace Sieve.UI
             }
         }
 
-        private void SavePreset(string name, string icon, string description, bool persist)
+        private bool SavePreset(string name, string icon, string description)
         {
             name = (name ?? string.Empty).Trim();
             if (string.IsNullOrWhiteSpace(name))
-                return;
+            {
+                _settings.LastScanReport = "Preset name is required.";
+                return false;
+            }
 
             var preset = !string.IsNullOrWhiteSpace(_editingPresetName)
                 ? _settings.Presets.FirstOrDefault(item => string.Equals(item.Name, _editingPresetName, StringComparison.OrdinalIgnoreCase))
@@ -1747,7 +2246,7 @@ namespace Sieve.UI
                 _settings.Presets.Any(item => !ReferenceEquals(item, preset) && string.Equals(item.Name, name, StringComparison.OrdinalIgnoreCase)))
             {
                 _settings.LastScanReport = "Preset name already exists: " + name;
-                return;
+                return false;
             }
 
             preset.Name = name;
@@ -1761,6 +2260,7 @@ namespace Sieve.UI
 
             SettingsStore.Save(_settings);
             _editingPresetName = string.Empty;
+            return true;
         }
 
         private void ExportPreset(string name)
@@ -1826,21 +2326,25 @@ namespace Sieve.UI
             SettingsStore.Save(_settings);
         }
 
-        private void Restore(bool render)
+        private IReadOnlyList<string> Restore(bool render)
         {
             var errors = PluginGate.RestoreAllDisabled();
+            _settings = SettingsStore.Load();
+            NormalizeSettings();
             if (errors.Count > 0)
                 _settings.LastScanReport = string.Join(Environment.NewLine, errors);
 
             foreach (var candidate in _candidates)
             {
-                candidate.Load = true;
-                candidate.IsDisabled = false;
-                candidate.CurrentPath = candidate.OriginalPath;
+                var disabledPath = candidate.OriginalPath + PluginCandidate.DisabledSuffix;
+                candidate.IsDisabled = File.Exists(disabledPath) && !File.Exists(candidate.OriginalPath);
+                candidate.Load = !candidate.IsDisabled && File.Exists(candidate.OriginalPath);
+                candidate.CurrentPath = candidate.IsDisabled ? disabledPath : candidate.OriginalPath;
             }
 
             CanonicalizeDuplicateGroups(_candidates);
             PersistCandidates();
+            return errors;
         }
 
         private List<PluginGroup> GetVisibleGroups()
@@ -1897,6 +2401,7 @@ namespace Sieve.UI
                 .ToList();
             _settings.PinnedPluginPaths = _settings.PinnedPluginPaths
                 .Where(PluginPolicy.IsManageablePath)
+                .Where(path => File.Exists(path) || File.Exists(path + PluginCandidate.DisabledSuffix))
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
                 .ToList();
@@ -1915,6 +2420,14 @@ namespace Sieve.UI
         {
             _candidates.RemoveAll(candidate =>
                 !PluginPolicy.IsManageablePath(candidate.OriginalPath));
+        }
+
+        private void RemoveMissingCachedCandidates()
+        {
+            _candidates.RemoveAll(candidate =>
+                !File.Exists(candidate.OriginalPath) &&
+                !File.Exists(candidate.CurrentPath) &&
+                !File.Exists(candidate.OriginalPath + PluginCandidate.DisabledSuffix));
         }
 
         private string BuildScanReport(List<PluginCandidate> candidates)
@@ -2370,13 +2883,13 @@ namespace Sieve.UI
         private static string HomeCss()
         {
             return @"
-.home-head{padding:16px 24px}.home-main{padding:14px 24px 12px}.home-foot{padding:4px 24px 14px}.logo-wordmark{width:42px;height:42px;padding:0;border:0;border-radius:0;background:transparent;overflow:hidden}.logo-wordmark img{display:block;width:100%;height:100%;object-fit:contain}.home-grid{gap:10px}.home-tile{position:relative;min-height:158px;border-radius:16px;padding:12px;overflow:hidden}.home-tile strong{font-size:24px}.home-tile.plus strong{font-size:54px}.home-tile .tile-hover{position:absolute;left:10px;right:10px;bottom:10px;z-index:2;display:block;max-height:52px;overflow:hidden;transform:translateY(8px);padding:7px 8px;border:1.5px solid #111;border-radius:8px;background:#111;color:#fff;font-size:10px;line-height:1.35;letter-spacing:.02em;text-transform:none;opacity:0;transition:opacity .14s ease,transform .14s ease;pointer-events:none}.home-tile.fill .tile-hover{background:#f7f7f4;color:#111}.home-tile:hover .tile-hover{opacity:1;transform:translateY(0)}@media(max-width:980px){.home-head{padding:14px 18px}.home-main{padding:12px 18px}.home-foot{padding:4px 18px 12px}.home-tile{min-height:138px}.home-tile strong{font-size:21px}}";
+.home-head{padding:16px 24px}.home-main{padding:14px 24px 12px}.home-foot{padding:4px 24px 14px}.logo-wordmark{width:42px;height:42px;padding:0;border:0;border-radius:0;background:transparent;overflow:hidden}.logo-wordmark img{display:block;width:100%;height:100%;object-fit:contain}.home-grid{gap:10px}.home-tile{position:relative;min-height:158px;border-radius:16px;padding:12px;overflow:hidden;transition:transform .16s ease,box-shadow .16s ease}.home-tile strong{font-size:24px}.home-tile.plus strong{font-size:54px}@media(max-width:980px){.home-head{padding:14px 18px}.home-main{padding:12px 18px}.home-foot{padding:4px 18px 12px}.home-tile{min-height:138px}.home-tile strong{font-size:21px}}";
         }
 
         private static string PresetMenuCss()
         {
             return @"
-.home-tile-main{display:flex;min-width:0;height:100%;flex-direction:column;justify-content:space-between}.preset-menu{position:absolute;top:8px;right:8px;z-index:5}.preset-menu summary{display:grid;width:26px;height:26px;place-items:center;border:1.5px solid #111;border-radius:8px;background:#f7f7f4;color:#111;cursor:pointer;font-size:19px;font-weight:900;line-height:1;list-style:none}.preset-menu summary::-webkit-details-marker{display:none}.preset-menu[open] summary{background:#111;color:#fff}.preset-menu>div{position:absolute;top:32px;right:0;display:flex;min-width:88px;flex-direction:column;gap:2px;padding:4px;border:1.5px solid #111;border-radius:9px;background:#fff;box-shadow:3px 3px 0 #111}.preset-menu>div a{padding:6px 7px;border-radius:5px;font-size:11px;font-weight:800}.preset-menu>div a:hover{background:#111;color:#fff}.preset-menu>div a:last-child:hover{background:#ba2f24}.preset-home .tile-hover{right:42px}";
+.home-tile-main{display:flex;min-width:0;height:100%;flex-direction:column;justify-content:space-between}.preset-menu{position:absolute;top:8px;right:8px;z-index:5}.preset-menu summary{display:grid;width:26px;height:26px;place-items:center;border:1.5px solid #111;border-radius:8px;background:#f7f7f4;color:#111;cursor:pointer;font-size:19px;font-weight:900;line-height:1;list-style:none}.preset-menu summary::-webkit-details-marker{display:none}.preset-menu[open] summary{background:#111;color:#fff}.preset-menu>div{position:absolute;top:32px;right:0;display:flex;min-width:88px;flex-direction:column;gap:2px;padding:4px;border:1.5px solid #111;border-radius:9px;background:#fff;box-shadow:3px 3px 0 #111}.preset-menu>div a{padding:6px 7px;border-radius:5px;font-size:11px;font-weight:800}.preset-menu>div a:hover{background:#111;color:#fff}.preset-menu>div a:last-child:hover{background:#ba2f24}";
         }
 
         private static string ManualRedesignCss()
@@ -2400,7 +2913,25 @@ namespace Sieve.UI
         private static string StartupLayoutCss()
         {
             return @"
-.home{display:flex;min-height:100vh;flex-direction:column}.home-head{min-height:42px;justify-content:flex-end;padding:12px 24px 6px}.home-meta{margin-top:0}.home-main{padding:8px 24px 0}.home-grid{display:flex;width:800px;max-width:calc(100vw - 48px);justify-content:flex-start;gap:10px;margin:0 auto;padding:0 0 8px;overflow-x:auto;overflow-y:hidden;scrollbar-width:thin;scroll-snap-type:x proximity}.home-tile{width:152px;height:152px;min-width:152px;min-height:0;flex:0 0 152px;aspect-ratio:1/1;padding:10px;border-radius:9px;scroll-snap-align:start}.home-tile strong{font-size:16px}.home-tile.plus strong{font-size:36px}.home-tile .preset-icon{width:28px;height:28px}.preset-home{cursor:grab;user-select:none}.preset-home.dragging{cursor:grabbing;opacity:.45;transform:scale(.97);box-shadow:none}.manual-selection{display:flex;width:800px;max-width:100%;align-items:center;justify-content:space-between;margin:5px auto 0;padding:8px 2px;color:#111}.manual-selection span{display:flex;align-items:baseline;gap:10px}.manual-selection strong{font-size:13px}.manual-selection em{font-size:10px;font-style:normal;color:#666}.manual-selection b{font-size:19px;font-weight:400;transition:transform .12s ease}.manual-selection:hover strong{text-decoration:underline;text-underline-offset:3px}.manual-selection:hover b{transform:translateX(4px)}.home-foot{justify-content:center;margin-top:0;padding:2px 24px 10px}@media(max-width:840px){.home-grid{width:446px}.home-tile{width:142px;height:142px;min-width:142px;flex-basis:142px}.manual-selection{width:446px}}";
+.home{display:flex;min-height:100vh;flex-direction:column}.home-head{min-height:42px;justify-content:flex-end;padding:12px 24px 6px}.home-meta{margin-top:0}.package-notice{display:flex;width:800px;max-width:calc(100vw - 48px);align-items:center;justify-content:space-between;gap:14px;margin:0 auto 6px;padding:8px 10px;border:1.5px solid #111;border-radius:9px;background:#fff;box-shadow:2px 2px 0 #111;font-size:10px}.package-notice span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.package-notice a{display:grid;width:20px;height:20px;flex:0 0 20px;place-items:center;border:1px solid #111;border-radius:50%;font-size:15px;font-weight:900}.home-main{padding:8px 24px 0}.home-grid{display:flex;width:800px;max-width:calc(100vw - 48px);justify-content:flex-start;gap:9px;margin:0 auto;padding:0 0 8px;overflow-x:auto;overflow-y:hidden;scrollbar-width:thin;scroll-snap-type:x proximity}.home-tile{width:137px;height:137px;min-width:137px;min-height:0;flex:0 0 137px;aspect-ratio:1/1;padding:9px;border-radius:8px;scroll-snap-align:start}.home-tile strong{font-size:15px}.home-tile.plus strong{font-size:33px}.home-tile .preset-icon{width:25px;height:25px}.home-reorder-item,.home-reorder-item a,.home-reorder-item img{user-select:none;-webkit-user-select:none;-webkit-user-drag:none;touch-action:pan-x}.home-reorder-done{position:fixed;top:43px;right:24px;z-index:60;display:none;height:30px;padding:0 13px;border:1.5px solid #111;border-radius:999px;background:#111;color:#fff;font-size:10px;font-weight:900;cursor:pointer;box-shadow:2px 2px 0 #888}.home-reorder-active .home-reorder-done{display:block}.home-reorder-active .home-reorder-item,.home-reorder-active .home-reorder-item a,.home-reorder-active .home-reorder-item img{cursor:grab;touch-action:none}.home-reorder-active .home-reorder-item{animation:homeJiggleA .28s ease-in-out infinite alternate!important;transform-origin:50% 55%;transition:none}.home-reorder-active .home-reorder-item:nth-child(even){animation-name:homeJiggleB!important;animation-delay:.06s!important}.home-reorder-active .home-reorder-item.home-reorder-dragging{z-index:25;cursor:grabbing;animation:none!important;transform:scale(1.03) rotate(0)!important;opacity:.86;box-shadow:5px 5px 0 #111}.home-reorder-active .preset-menu{display:none!important}.home-reorder-active .manual-selection,.home-reorder-active~.manual-selection{pointer-events:none;opacity:.5}@keyframes homeJiggleA{from{transform:rotate(-.28deg) translateY(-.35px)}to{transform:rotate(.28deg) translateY(.35px)}}@keyframes homeJiggleB{from{transform:rotate(.25deg) translateY(.35px)}to{transform:rotate(-.25deg) translateY(-.35px)}}@media(prefers-reduced-motion:reduce){.home-reorder-active .home-reorder-item{animation:none!important}}.manual-selection{display:flex;width:800px;max-width:100%;align-items:center;justify-content:space-between;margin:5px auto 0;padding:8px 2px;color:#111}.manual-selection span{display:flex;align-items:baseline;gap:10px}.manual-selection strong{font-size:13px}.manual-selection em{font-size:10px;font-style:normal;color:#666}.manual-selection b{font-size:19px;font-weight:400;transition:transform .12s ease}.manual-selection:hover strong{text-decoration:underline;text-underline-offset:3px}.manual-selection:hover b{transform:translateX(4px)}.home-foot{justify-content:center;margin-top:0;padding:2px 24px 10px}@media(max-width:840px){.home-grid{width:410px}.home-tile{width:128px;height:128px;min-width:128px;flex-basis:128px}.manual-selection{width:410px}.home-reorder-done{right:18px}}";
+        }
+
+        private static string EmptyLibraryPromptCss()
+        {
+            return @"
+.empty-library-layer{position:fixed;inset:0;z-index:1000;display:grid;place-items:center;padding:18px;background:rgba(247,247,244,.88);background-image:radial-gradient(rgba(17,17,17,.16) .7px,transparent .8px);background-size:9px 9px;backdrop-filter:blur(2px)}.empty-library-card{position:relative;width:590px;max-width:100%;padding:18px;border:2px solid #111;border-radius:14px;background:#f8f8f6;box-shadow:7px 7px 0 #111}.empty-library-mark{position:absolute;top:16px;right:18px;display:flex;align-items:flex-end;gap:3px;height:25px}.empty-library-mark span{display:block;width:6px;border:1.5px solid #111;border-radius:6px 6px 2px 2px;background:#fff}.empty-library-mark span:nth-child(1){height:10px}.empty-library-mark span:nth-child(2){height:18px}.empty-library-mark span:nth-child(3){height:25px;background:#111}.empty-library-copy{max-width:460px;padding-right:44px}.empty-library-kicker{display:block;margin-bottom:7px;font-size:9px;font-weight:900;letter-spacing:.14em;text-transform:uppercase}.empty-library-copy h1{margin:0;font-size:27px;line-height:1}.empty-library-copy p{max-width:475px;margin:8px 0 14px;color:#555;font-size:11px;line-height:1.45}.empty-library-actions{display:grid;grid-template-columns:1fr 1fr;gap:9px}.empty-library-action{position:relative;display:grid;grid-template-columns:1fr auto;grid-template-rows:auto auto;min-height:72px;padding:11px 12px;border:1.5px solid #111;border-radius:9px;background:#fff;box-shadow:3px 3px 0 #111;transition:transform .12s ease,box-shadow .12s ease}.empty-library-action.primary{background:#111;color:#fff}.empty-library-action span{align-self:end;font-size:16px;font-weight:950}.empty-library-action em{align-self:start;color:inherit;font-size:9px;font-style:normal;opacity:.7}.empty-library-action b{grid-column:2;grid-row:1 / span 2;align-self:center;font-size:20px;font-weight:400;transition:transform .12s ease}.empty-library-action:hover{transform:translate(2px,2px);box-shadow:1px 1px 0 #111}.empty-library-action:hover b{transform:translateX(2px)}.empty-library-action:focus-visible{outline:3px solid #777;outline-offset:3px}@media(max-width:620px){.empty-library-card{width:430px}.empty-library-actions{grid-template-columns:1fr}.empty-library-copy h1{font-size:23px}.empty-library-action{min-height:62px}}";
+        }
+
+        private static string BenchmarkCss()
+        {
+            return @"
+.benchmark{margin:16px 24px;border:2px solid #111;border-radius:18px;background:#fff;box-shadow:5px 5px 0 #111;overflow:hidden}.benchmark-head{display:flex;align-items:flex-start;justify-content:space-between;gap:18px;padding:15px 17px;border-bottom:1.5px solid #111}.benchmark-head>div{display:flex;flex-direction:column;gap:4px}.benchmark-head span{font-size:9px;font-weight:900;letter-spacing:.11em;text-transform:uppercase;color:#666}.benchmark-head strong{font-size:21px;line-height:1.05}.benchmark-head em{max-width:620px;font-size:10px;font-style:normal;line-height:1.4;color:#666}.benchmark-head a{flex:0 0 auto;padding:7px 11px;border:1.5px solid #111;border-radius:999px;background:#111;color:#fff;font-size:9px;font-weight:900}.benchmark-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}.benchmark-metric{display:flex;min-height:108px;flex-direction:column;justify-content:center;gap:5px;padding:14px 17px;border-left:1px solid #ccc}.benchmark-metric:first-child{border-left:0}.benchmark-metric span{font-size:9px;font-weight:850;letter-spacing:.07em;text-transform:uppercase;color:#666}.benchmark-metric strong{font-size:29px;line-height:1}.benchmark-metric em{font-size:10px;font-style:normal;color:#666}.benchmark-metric.savings{background:#111;color:#fff}.benchmark-metric.savings span,.benchmark-metric.savings em{color:#d7d7d2}.benchmark-metric.slower{background:#f3d9d6;color:#8e1712}.benchmark-empty{padding:22px 17px}.benchmark-empty strong{display:block;margin-bottom:5px;font-size:16px}.benchmark-empty p{max-width:680px;margin:0;color:#666;font-size:11px;line-height:1.5}.benchmark-empty-actions{display:flex;gap:8px;margin-top:13px}.benchmark-empty-actions a{padding:7px 11px;border:1.5px solid #111;border-radius:999px;font-size:9px;font-weight:900}.benchmark-empty-actions a:first-child{background:#111;color:#fff}.benchmark-ranking{overflow:auto;border-top:1.5px solid #111}.preset-timing-panel .benchmark-ranking{border-top:0}.benchmark-ranking table{width:100%;min-width:620px;border-collapse:collapse}.benchmark-ranking th,.benchmark-ranking td{padding:11px 14px;border-bottom:1px solid #d7d7d2;text-align:left;font-size:11px}.benchmark-ranking th{background:#111;color:#fff;font-size:8px;letter-spacing:.08em;text-transform:uppercase}.benchmark-ranking tr:last-child td{border-bottom:0}.timing-measure{display:inline-block;padding:5px 9px;border:1.5px solid #111;border-radius:999px;background:#111;color:#fff;font-size:9px;font-weight:900}.timing-unavailable{color:#777;font-size:9px;font-weight:800}.history-note{margin:10px 24px;color:#666;font-size:10px}@media(max-width:700px){.benchmark-head{flex-direction:column}.benchmark-grid{grid-template-columns:1fr}.benchmark-metric{border-top:1px solid #ccc;border-left:0}.benchmark-metric:first-child{border-top:0}}";
+        }
+
+        private static string WorkspaceMenuCss()
+        {
+            return @"
+.workspace-page{height:100vh;min-height:0;overflow:hidden;background-color:#f8f8f6;background-image:radial-gradient(rgba(0,0,0,.17) .7px,transparent .8px);background-size:9px 9px}.workspace-page .workspace-head{background-color:rgba(248,248,246,.94);background-image:radial-gradient(rgba(0,0,0,.18) .7px,transparent .8px);background-size:9px 9px}.workspace-body{height:calc(100vh - 82px);min-height:0;padding:10px 24px 16px}.workspace-panel{display:flex;height:calc(100% - 5px);min-height:220px;flex-direction:column;margin:0}.workspace-panel>.benchmark-head{flex:0 0 auto;padding:11px 15px}.workspace-panel>.benchmark-head strong{font-size:18px}.workspace-panel>.benchmark-head em{font-size:9px}.workspace-panel-footer{display:flex;min-height:48px;flex:0 0 auto;align-items:center;justify-content:space-between;gap:12px;padding:8px 14px;border-top:1.5px solid #111;background:#fff}.workspace-panel-footer>span{color:#666;font-size:9px;font-weight:800;letter-spacing:.07em;text-transform:uppercase}.workspace-panel-footer>div{display:flex;align-items:center;justify-content:flex-end;gap:7px}.workspace-panel-footer a{display:inline-flex;min-height:29px;align-items:center;padding:5px 10px;border:1.5px solid #111;border-radius:999px;background:#fff;font-size:9px;font-weight:900}.workspace-panel-footer a.primary{background:#111;color:#fff}.manual-workspace-panel .controls{flex:0 0 auto;margin:0;padding:9px 14px;border-top:0;border-bottom:1.5px solid #111;background:#f8f8f6}.manual-workspace-panel .controls a,.manual-workspace-panel .search button{font-size:9px}.manual-workspace-panel .search input{height:30px;font-size:10px}.manual-plugin-region{min-height:0;flex:1;overflow:auto;background:#fff}.manual-plugin-region.grid-region{padding:12px 14px}.manual-plugin-region .plugin-grid{margin:0}.manual-plugin-region .plugin-grid-empty{margin:0}.manual-plugin-region.list-region{padding:0;overflow:hidden}.manual-plugin-region .plugin-list-view{height:100%;max-height:none;margin:0;border:0;border-radius:0}.manual-plugin-region .plugin-list-view table{min-width:900px}.workspace-review{flex:0 0 auto;margin:0;padding:8px 14px;border:0;border-top:1px solid #d7d7d2;border-radius:0;background:#f8f8f6;font-size:10px}.workspace-review[open]{max-height:190px;overflow:auto}.workspace-review pre{max-height:90px;margin-bottom:4px}.document-panel-scroll{min-height:0;flex:1;overflow:auto;background:#fff}.document-workspace-panel .drop-zone{min-height:118px;margin:12px 14px;border-radius:12px}.document-workspace-panel .drop-zone strong{font-size:20px}.document-workspace-panel .drop-zone span{font-size:9px}.document-workspace-panel .drop-zone input{max-width:420px;padding:5px 8px;font-size:10px}.document-workspace-panel .drop-zone input::file-selector-button{margin-right:9px;padding:5px 9px;border:1px solid #111;border-radius:999px;background:#111;color:#fff;font-size:9px;font-weight:900;cursor:pointer}.document-workspace-panel .document-table{max-height:none;border-top:1.5px solid #111}.document-workspace-panel .document-table table{min-width:880px}.document-workspace-panel .compatibility{margin:12px 14px;padding:12px;border-width:1.5px;border-radius:10px;box-shadow:none}.document-workspace-panel .compatibility-status>strong{font-size:22px}.document-workspace-panel .compatibility-counts>div{min-height:64px}.document-workspace-panel .compatibility-counts strong{font-size:22px}.document-workspace-panel .document-recommendation,.document-workspace-panel .review{margin:12px 14px}.document-workspace-panel .review:last-child{margin-bottom:14px}@media(max-width:700px){.workspace-body{height:calc(100vh - 74px);padding:8px 14px 14px}.workspace-panel>.benchmark-head{flex-direction:row}.workspace-panel>.benchmark-head>div{min-width:0}.workspace-panel>.benchmark-head em{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.manual-workspace-panel .controls{align-items:stretch}.manual-workspace-panel .search{min-width:100%}.manual-plugin-region.grid-region{padding:10px}.workspace-panel-footer>span{display:none}.workspace-panel-footer{justify-content:flex-end}.document-workspace-panel .drop-zone{min-height:105px;margin:10px}.document-workspace-panel .drop-zone strong{font-size:17px}}";
         }
 
         private static string PresetEditorCss()
@@ -2411,7 +2942,22 @@ namespace Sieve.UI
 
         private static string PresetEditorLayerCss()
         {
-            return ".preset-editor-identity{z-index:auto}.preset-live-tile{z-index:auto}.preset-live-tile.icon-open{z-index:31}";
+            return @"
+.preset-editor-head.history-head{height:82px;min-height:82px;align-items:stretch;justify-content:flex-start;gap:12px;padding:10px 24px;background-color:rgba(248,248,246,.94);background-image:radial-gradient(rgba(0,0,0,.18) .7px,transparent .8px);background-size:9px 9px}.preset-editor-head .preset-editor-actions{margin-left:auto}.preset-editor-tools{top:82px}.preset-editor-identity{z-index:auto}.preset-live-tile{z-index:auto}.preset-live-tile.icon-open{z-index:31}@media(max-width:700px){.preset-editor-head.history-head{height:74px;min-height:74px;padding:8px 14px}.preset-editor-tools{top:74px}.preset-editor-actions>span{display:none}}";
+        }
+
+        private sealed class HomeMenuTile
+        {
+            public string Key { get; set; } = string.Empty;
+            public string Markup { get; set; } = string.Empty;
+        }
+
+        private sealed class HttpRequestData
+        {
+            public string Method { get; set; } = "GET";
+            public string Target { get; set; } = "/";
+            public Dictionary<string, string> Headers { get; set; } = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            public byte[] Body { get; set; } = Array.Empty<byte>();
         }
 
         private sealed class PluginGroup

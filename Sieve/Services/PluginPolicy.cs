@@ -47,16 +47,14 @@ namespace Sieve.Services
         {
             var originalPath = Models.PluginCandidate.NormalizeOriginalPath(path);
             return IsLoadableExtension(originalPath) &&
-                !IsRhinoInstallPath(originalPath) &&
-                !IsCoreGrasshopperAssembly(Path.GetFileNameWithoutExtension(originalPath));
+                !IsRhinoInstallPath(originalPath);
         }
 
         public static bool IsUnsupportedManagedPath(string path)
         {
             var originalPath = Models.PluginCandidate.NormalizeOriginalPath(path);
             return !IsLoadableExtension(originalPath) ||
-                IsRhinoInstallPath(originalPath) ||
-                IsCoreGrasshopperAssembly(Path.GetFileNameWithoutExtension(originalPath));
+                IsRhinoInstallPath(originalPath);
         }
 
         public static bool IsCoreGrasshopperAssembly(string name)
@@ -78,6 +76,11 @@ namespace Sieve.Services
                         return true;
                 }
             }
+
+            if (OperatingSystem.IsMacOS() &&
+                !string.IsNullOrEmpty(GrasshopperPaths.MacRhinoAppDirectory) &&
+                normalized.StartsWith(GrasshopperPaths.MacRhinoAppDirectory + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                return true;
 
             return normalized.Contains("\\program files\\rhino ", StringComparison.OrdinalIgnoreCase) ||
                 normalized.Contains("/applications/rhino ", StringComparison.OrdinalIgnoreCase) ||

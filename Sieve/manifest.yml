@@ -1,0 +1,6 @@
+name: sieve
+version: 1.0.0-rc.1
+authors:
+  - ToolWorksLAB
+description: Launch Grasshopper with a controlled set of plug-ins and reusable presets.
+url: https://github.com/ToolWorksLAB/Sieve

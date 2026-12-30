@@ -6,15 +6,22 @@ using System.Linq;
 using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
-using Rhino;
+using System.Xml.Linq;
 using Sieve.Models;
 
 namespace Sieve.Services
 {
     public sealed class GrasshopperDocumentAnalyzer
     {
+        public const int MaximumDocumentBytes = 128 * 1024 * 1024;
         private static readonly Regex AssemblyNamePattern = new Regex(@"([A-Za-z][A-Za-z0-9_. +\-]{1,80}),\s*Version=([0-9]+(?:\.[0-9]+){1,3})", RegexOptions.Compiled);
-        private static readonly Regex TokenPattern = new Regex(@"(?:Assembly|Library|Plugin|Category|Name|NickName|SubCategory)(?:FullName)?[\x00-\x20.]{1,24}([A-Za-z][A-Za-z0-9_. +\-]{1,80})", RegexOptions.Compiled);
+        private const int MaxEmbeddedClusterCount = 512;
+        private const int MaxArchiveDepth = 16;
+        private const int MaxEmbeddedClusterBytes = 32 * 1024 * 1024;
+        private const long MaxTotalEmbeddedClusterBytes = 128L * 1024 * 1024;
+        private const int MaxZipEntries = 1024;
+        private const int MaxZipEntryBytes = 32 * 1024 * 1024;
+        private const long MaxTotalZipBytes = 128L * 1024 * 1024;
         private static readonly HashSet<string> IgnoredAssemblies = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "Grasshopper",
@@ -43,9 +50,27 @@ namespace Sieve.Services
 
         public DocumentAnalysisResult Analyze(string fileName, byte[] bytes, IEnumerable<PluginCandidate> installedCandidates)
         {
+            bytes ??= Array.Empty<byte>();
+            if (bytes.Length > MaximumDocumentBytes)
+                throw new InvalidDataException($"The Grasshopper document exceeds Sieve's {MaximumDocumentBytes / (1024 * 1024)} MB analysis limit.");
+
             var result = new DocumentAnalysisResult { FileName = fileName };
-            var text = ExtractReadableText(bytes);
-            var requirements = ExtractRequirements(text)
+            var requirementMap = new Dictionary<string, DocumentPluginRequirement>(StringComparer.OrdinalIgnoreCase);
+            var seenClusters = new HashSet<string>(StringComparer.Ordinal);
+            var embeddedClusterCount = 0;
+            long embeddedClusterBytes = 0;
+            var usedStructuredArchive = ExtractArchiveRequirements(
+                bytes,
+                requirementMap,
+                seenClusters,
+                ref embeddedClusterCount,
+                ref embeddedClusterBytes,
+                0);
+
+            if (!usedStructuredArchive)
+                ExtractFallbackRequirements(ExtractReadableText(bytes), requirementMap);
+
+            var requirements = requirementMap.Values
                 .Where(requirement => !IgnoredAssemblies.Contains(requirement.Name))
                 .OrderBy(requirement => requirement.Name, StringComparer.OrdinalIgnoreCase)
                 .ToList();
@@ -56,10 +81,116 @@ namespace Sieve.Services
             if (!requirements.Any())
                 result.Notes.Add("No external plugin signatures were found. This can happen with native-only files or heavily compressed/obfuscated archives.");
 
-            if (text.IndexOf("Cluster", StringComparison.OrdinalIgnoreCase) >= 0)
-                result.Notes.Add("Cluster markers were found and included in the recursive text scan. Embedded cluster archives are scanned as part of the file bytes.");
+            if (!usedStructuredArchive)
+                result.Notes.Add("GH_IO could not normalize the document, so Sieve used a conservative assembly-signature fallback.");
+
+            if (embeddedClusterCount > 0)
+                result.Notes.Add($"Scanned {embeddedClusterCount} embedded cluster archive{(embeddedClusterCount == 1 ? string.Empty : "s")} for additional library records.");
 
             return result;
+        }
+
+        private static bool ExtractArchiveRequirements(
+            byte[] bytes,
+            Dictionary<string, DocumentPluginRequirement> requirements,
+            HashSet<string> seenClusters,
+            ref int embeddedClusterCount,
+            ref long embeddedClusterBytes,
+            int depth)
+        {
+            if (depth > MaxArchiveDepth)
+                return false;
+
+            var archiveXml = GhArchiveReader.TrySerializeXml(bytes);
+            if (string.IsNullOrWhiteSpace(archiveXml))
+                return false;
+
+            XDocument document;
+            try
+            {
+                document = XDocument.Parse(archiveXml, LoadOptions.None);
+            }
+            catch
+            {
+                return false;
+            }
+
+            foreach (var library in document.Descendants().Where(element =>
+                string.Equals(element.Name.LocalName, "chunk", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals((string)element.Attribute("name"), "Library", StringComparison.OrdinalIgnoreCase)))
+            {
+                var assemblyFullName = ReadDirectItem(library, "AssemblyFullName");
+                var displayName = ReadDirectItem(library, "Name");
+                var assemblyVersion = ReadDirectItem(library, "AssemblyVersion");
+                var displayVersion = ReadDirectItem(library, "Version");
+
+                var assemblyMatch = AssemblyNamePattern.Match(assemblyFullName);
+                var name = assemblyMatch.Success
+                    ? Clean(assemblyMatch.Groups[1].Value)
+                    : Clean(displayName);
+                var version = assemblyMatch.Success
+                    ? assemblyMatch.Groups[2].Value
+                    : FirstNonEmpty(assemblyVersion, displayVersion);
+
+                AddRequirement(requirements, name, version, Clean(displayName));
+            }
+
+            foreach (var clusterItem in document.Descendants().Where(element =>
+                string.Equals(element.Name.LocalName, "item", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals((string)element.Attribute("name"), "ClusterDocument", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals((string)element.Attribute("type_name"), "gh_bytearray", StringComparison.OrdinalIgnoreCase)))
+            {
+                if (embeddedClusterCount >= MaxEmbeddedClusterCount)
+                    break;
+
+                var encoded = clusterItem.Value.Trim();
+                if (string.IsNullOrWhiteSpace(encoded))
+                    continue;
+                var estimatedBytes = encoded.Length * 3L / 4L;
+                if (estimatedBytes > MaxEmbeddedClusterBytes ||
+                    embeddedClusterBytes > MaxTotalEmbeddedClusterBytes - estimatedBytes)
+                    continue;
+
+                embeddedClusterCount++;
+                if (!seenClusters.Add(encoded))
+                    continue;
+                embeddedClusterBytes += estimatedBytes;
+
+                try
+                {
+                    ExtractArchiveRequirements(
+                        Convert.FromBase64String(encoded),
+                        requirements,
+                        seenClusters,
+                        ref embeddedClusterCount,
+                        ref embeddedClusterBytes,
+                        depth + 1);
+                }
+                catch (FormatException)
+                {
+                    // A malformed embedded cluster must not invalidate the document's main library table.
+                }
+            }
+
+            return true;
+        }
+
+        private static string ReadDirectItem(XElement chunk, string itemName)
+        {
+            var items = chunk.Elements().FirstOrDefault(element =>
+                string.Equals(element.Name.LocalName, "items", StringComparison.OrdinalIgnoreCase));
+            if (items == null)
+                return string.Empty;
+
+            var item = items.Elements().FirstOrDefault(element =>
+                string.Equals(element.Name.LocalName, "item", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals((string)element.Attribute("name"), itemName, StringComparison.OrdinalIgnoreCase));
+            return item?.Value?.Trim() ?? string.Empty;
+        }
+
+        private static string FirstNonEmpty(params string[] values)
+        {
+            return values.FirstOrDefault(value => !string.IsNullOrWhiteSpace(value)) ?? string.Empty;
         }
 
         private static string ExtractReadableText(byte[] bytes)
@@ -70,7 +201,7 @@ namespace Sieve.Services
                 Encoding.Unicode.GetString(bytes)
             };
 
-            var archiveXml = TrySerializeWithGhIo(bytes);
+            var archiveXml = GhArchiveReader.TrySerializeXml(bytes);
             if (!string.IsNullOrWhiteSpace(archiveXml))
                 parts.Add(archiveXml);
 
@@ -80,12 +211,15 @@ namespace Sieve.Services
                 {
                     using var memory = new MemoryStream(bytes);
                     using var archive = new ZipArchive(memory, ZipArchiveMode.Read);
-                    foreach (var entry in archive.Entries)
+                    long totalExpandedBytes = 0;
+                    foreach (var entry in archive.Entries.Take(MaxZipEntries))
                     {
+                        if (entry.Length < 0 || entry.Length > MaxZipEntryBytes ||
+                            totalExpandedBytes > MaxTotalZipBytes - entry.Length)
+                            continue;
                         using var stream = entry.Open();
-                        using var copy = new MemoryStream();
-                        stream.CopyTo(copy);
-                        var entryBytes = copy.ToArray();
+                        var entryBytes = ReadLimitedBytes(stream, (int)entry.Length, MaxZipEntryBytes);
+                        totalExpandedBytes += entryBytes.Length;
                         parts.Add(Encoding.UTF8.GetString(entryBytes));
                         parts.Add(Encoding.Unicode.GetString(entryBytes));
                     }
@@ -99,75 +233,23 @@ namespace Sieve.Services
             return string.Join("\n", parts);
         }
 
-        private static string TrySerializeWithGhIo(byte[] bytes)
+        private static byte[] ReadLimitedBytes(Stream input, int expectedLength, int maximumLength)
         {
-            try
+            if (expectedLength < 0 || expectedLength > maximumLength)
+                return Array.Empty<byte>();
+
+            using var output = new MemoryStream(Math.Min(expectedLength, maximumLength));
+            var buffer = new byte[81920];
+            var total = 0;
+            while (total < expectedLength)
             {
-                var ghIo = LoadGhIoAssembly();
-                if (ghIo == null)
-                    return string.Empty;
-
-                var archiveType = ghIo.GetType("GH_IO.Serialization.GH_Archive");
-                if (archiveType == null)
-                    return string.Empty;
-
-                var archive = Activator.CreateInstance(archiveType);
-                var deserializeBinary = archiveType.GetMethod("Deserialize_Binary", new[] { typeof(byte[]) });
-                var deserializeXml = archiveType.GetMethod("Deserialize_Xml", new[] { typeof(string) });
-                var serializeXml = archiveType.GetMethod("Serialize_Xml", Type.EmptyTypes);
-
-                var ok = false;
-                if (LooksLikeXml(bytes) && deserializeXml != null)
-                    ok = (bool)deserializeXml.Invoke(archive, new object[] { Encoding.UTF8.GetString(bytes) });
-
-                if (!ok && deserializeBinary != null)
-                    ok = (bool)deserializeBinary.Invoke(archive, new object[] { bytes });
-
-                return ok && serializeXml != null
-                    ? serializeXml.Invoke(archive, Array.Empty<object>()) as string ?? string.Empty
-                    : string.Empty;
+                var read = input.Read(buffer, 0, Math.Min(buffer.Length, expectedLength - total));
+                if (read <= 0)
+                    break;
+                output.Write(buffer, 0, read);
+                total += read;
             }
-            catch
-            {
-                return string.Empty;
-            }
-        }
-
-        private static Assembly LoadGhIoAssembly()
-        {
-            var loaded = AppDomain.CurrentDomain.GetAssemblies()
-                .FirstOrDefault(assembly => string.Equals(assembly.GetName().Name, "GH_IO", StringComparison.OrdinalIgnoreCase));
-            if (loaded != null)
-                return loaded;
-
-            try
-            {
-                return Assembly.Load("GH_IO");
-            }
-            catch
-            {
-                // Try a Rhino 8 Windows install path as a fallback. On Mac/Rhino-loaded contexts, Assembly.Load above is expected to work.
-            }
-
-            try
-            {
-                var rhinoFolder = Path.GetDirectoryName(typeof(RhinoApp).Assembly.Location) ?? string.Empty;
-                var candidate = Path.Combine(rhinoFolder, "Plug-ins", "Grasshopper", "GH_IO.dll");
-                if (File.Exists(candidate))
-                    return Assembly.LoadFrom(candidate);
-            }
-            catch
-            {
-                return null;
-            }
-
-            return null;
-        }
-
-        private static bool LooksLikeXml(byte[] bytes)
-        {
-            var prefix = Encoding.UTF8.GetString(bytes.Take(Math.Min(bytes.Length, 256)).ToArray()).TrimStart();
-            return prefix.StartsWith("<", StringComparison.Ordinal);
+            return output.ToArray();
         }
 
         private static bool LooksLikeZip(byte[] bytes)
@@ -175,25 +257,10 @@ namespace Sieve.Services
             return bytes.Length > 4 && bytes[0] == 0x50 && bytes[1] == 0x4B;
         }
 
-        private static IEnumerable<DocumentPluginRequirement> ExtractRequirements(string text)
+        private static void ExtractFallbackRequirements(string text, Dictionary<string, DocumentPluginRequirement> requirements)
         {
-            var requirements = new Dictionary<string, DocumentPluginRequirement>(StringComparer.OrdinalIgnoreCase);
-
             foreach (Match match in AssemblyNamePattern.Matches(text))
-            {
                 AddRequirement(requirements, Clean(match.Groups[1].Value), match.Groups[2].Value, string.Empty);
-            }
-
-            foreach (Match match in TokenPattern.Matches(text))
-            {
-                var value = Clean(match.Groups[1].Value);
-                if (value.Length < 2 || value.Contains("Copyright", StringComparison.OrdinalIgnoreCase))
-                    continue;
-
-                AddRequirement(requirements, value, string.Empty, value);
-            }
-
-            return requirements.Values;
         }
 
         private static void AddRequirement(Dictionary<string, DocumentPluginRequirement> requirements, string name, string version, string category)
@@ -246,7 +313,7 @@ namespace Sieve.Services
                 var exact = !string.IsNullOrWhiteSpace(requirement.Version) &&
                     Version.TryParse(requirement.Version, out var requiredVersion) &&
                     Version.TryParse(CleanVersion(best.Version), out var candidateVersion) &&
-                    requiredVersion.Equals(candidateVersion);
+                    VersionsEquivalent(requiredVersion, candidateVersion);
 
                 yield return new DocumentPluginMatch
                 {
@@ -263,7 +330,9 @@ namespace Sieve.Services
         private static bool IsCandidateMatch(DocumentPluginRequirement requirement, PluginCandidate candidate)
         {
             var requirementFamily = GetPluginFamilyName(requirement.Name);
-            return ContainsLoose(candidate.Name, requirement.Name) ||
+            var assemblyName = ResolveAssemblyName(candidate);
+            return ContainsLoose(assemblyName, requirement.Name) ||
+                ContainsLoose(candidate.Name, requirement.Name) ||
                 ContainsLoose(Path.GetFileNameWithoutExtension(candidate.OriginalPath), requirement.Name) ||
                 ContainsLoose(candidate.Category, requirement.Name) ||
                 ContainsLoose(requirement.Name, candidate.Name) ||
@@ -274,16 +343,46 @@ namespace Sieve.Services
         private static int PluginFamilyDistance(string requirementName, PluginCandidate candidate)
         {
             var family = NormalizeName(GetPluginFamilyName(requirementName));
+            var candidateAssembly = NormalizeName(ResolveAssemblyName(candidate));
             var candidateName = NormalizeName(candidate.Name);
             var candidateFile = NormalizeName(Path.GetFileNameWithoutExtension(candidate.OriginalPath));
 
-            if (string.Equals(candidateFile, NormalizeName(requirementName), StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(candidateAssembly, NormalizeName(requirementName), StringComparison.OrdinalIgnoreCase))
                 return 0;
-            if (string.Equals(candidateName, family, StringComparison.OrdinalIgnoreCase) || string.Equals(candidateFile, family, StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(candidateFile, NormalizeName(requirementName), StringComparison.OrdinalIgnoreCase))
                 return 1;
-            if (candidateFile.Contains(family, StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(candidateName, family, StringComparison.OrdinalIgnoreCase) || string.Equals(candidateFile, family, StringComparison.OrdinalIgnoreCase))
                 return 2;
+            if (candidateFile.Contains(family, StringComparison.OrdinalIgnoreCase))
+                return 3;
             return 10;
+        }
+
+        private static string ResolveAssemblyName(PluginCandidate candidate)
+        {
+            if (!string.IsNullOrWhiteSpace(candidate.AssemblyName))
+                return candidate.AssemblyName;
+            if (!string.Equals(candidate.Kind, "GHA", StringComparison.OrdinalIgnoreCase))
+                return string.Empty;
+
+            foreach (var path in new[] { candidate.CurrentPath, candidate.OriginalPath })
+            {
+                try
+                {
+                    if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
+                    {
+                        candidate.AssemblyName = AssemblyName.GetAssemblyName(path).Name ?? string.Empty;
+                        if (!string.IsNullOrWhiteSpace(candidate.AssemblyName))
+                            return candidate.AssemblyName;
+                    }
+                }
+                catch
+                {
+                    // Keep checking available paths, then fall back to filename matching.
+                }
+            }
+
+            return string.Empty;
         }
 
         private static string GetPluginFamilyName(string requirementName)
@@ -323,10 +422,23 @@ namespace Sieve.Services
             if (!Version.TryParse(CleanVersion(candidate), out var candidateVersion))
                 return long.MaxValue / 2;
 
-            return Math.Abs(requiredVersion.Major - candidateVersion.Major) * 1_000_000_000L +
-                Math.Abs(requiredVersion.Minor - candidateVersion.Minor) * 1_000_000L +
-                Math.Abs(requiredVersion.Build - candidateVersion.Build) * 1_000L +
-                Math.Abs(requiredVersion.Revision - candidateVersion.Revision);
+            return Math.Abs(VersionPart(requiredVersion.Major) - VersionPart(candidateVersion.Major)) * 1_000_000_000L +
+                Math.Abs(VersionPart(requiredVersion.Minor) - VersionPart(candidateVersion.Minor)) * 1_000_000L +
+                Math.Abs(VersionPart(requiredVersion.Build) - VersionPart(candidateVersion.Build)) * 1_000L +
+                Math.Abs(VersionPart(requiredVersion.Revision) - VersionPart(candidateVersion.Revision));
+        }
+
+        private static bool VersionsEquivalent(Version left, Version right)
+        {
+            return VersionPart(left.Major) == VersionPart(right.Major) &&
+                VersionPart(left.Minor) == VersionPart(right.Minor) &&
+                VersionPart(left.Build) == VersionPart(right.Build) &&
+                VersionPart(left.Revision) == VersionPart(right.Revision);
+        }
+
+        private static int VersionPart(int value)
+        {
+            return Math.Max(0, value);
         }
 
         private static string CleanVersion(string value)

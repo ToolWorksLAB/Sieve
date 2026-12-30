@@ -19,4 +19,4 @@ using Rhino.PlugIns;
 
 // The following GUID is for the ID of the typelib if this project is exposed to COM
 // This will also be the Guid of the Rhino plug-in
-[assembly: Guid("968cca93-8065-48b7-acee-247dd561601f")] 
+[assembly: Guid("968cca93-8065-48b7-acee-247dd561601f")]

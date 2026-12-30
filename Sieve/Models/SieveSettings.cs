@@ -10,6 +10,7 @@ namespace Sieve.Models
         public List<PluginCandidate> LastScan { get; set; } = new List<PluginCandidate>();
         public List<string> DisabledPaths { get; set; } = new List<string>();
         public List<string> PinnedPluginPaths { get; set; } = new List<string>();
+        public List<string> HomeTileOrder { get; set; } = new List<string>();
         public List<ScanChange> LastScanChanges { get; set; } = new List<ScanChange>();
         public List<LaunchRecord> LaunchHistory { get; set; } = new List<LaunchRecord>();
         public List<PluginIconCacheEntry> PluginIconCache { get; set; } = new List<PluginIconCacheEntry>();

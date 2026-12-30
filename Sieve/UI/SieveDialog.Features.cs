@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -21,6 +22,7 @@ namespace Sieve.UI
             _settings.LastScan ??= new List<PluginCandidate>();
             _settings.DisabledPaths ??= new List<string>();
             _settings.PinnedPluginPaths ??= new List<string>();
+            _settings.HomeTileOrder ??= new List<string>();
             _settings.LastScanChanges ??= new List<ScanChange>();
             _settings.LaunchHistory ??= new List<LaunchRecord>();
             _settings.PluginIconCache ??= new List<PluginIconCacheEntry>();
@@ -42,11 +44,21 @@ namespace Sieve.UI
                     candidate.IconDataUrl = string.Empty;
                 _settings.IconExtractionVersion = CurrentIconExtractionVersion;
             }
+            var presetIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var preset in _settings.Presets)
             {
+                if (string.IsNullOrWhiteSpace(preset.Id) || !presetIds.Add(preset.Id))
+                {
+                    preset.Id = Guid.NewGuid().ToString("N");
+                    presetIds.Add(preset.Id);
+                }
                 preset.PluginPaths ??= new List<string>();
                 preset.ProjectFolders ??= new List<string>();
             }
+            _settings.HomeTileOrder = _settings.HomeTileOrder
+                .Where(key => !string.IsNullOrWhiteSpace(key))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
         }
 
         private List<ScanChange> CalculateScanChanges(IEnumerable<PluginCandidate> previous, IEnumerable<PluginCandidate> current)
@@ -66,7 +78,7 @@ namespace Sieve.UI
                     PluginName = candidate.Name,
                     Detail = matchingPrevious.Count == 0
                         ? CompactPath(candidate.OriginalPath)
-                        : $"{FirstNonEmpty(matchingPrevious[0].Version, "unknown")} to {FirstNonEmpty(candidate.Version, "unknown")}" 
+                        : $"{FirstNonEmpty(matchingPrevious[0].Version, "unknown")} to {FirstNonEmpty(candidate.Version, "unknown")}"
                 });
             }
 
@@ -177,6 +189,30 @@ namespace Sieve.UI
                 return;
 
             _settings.Presets = names.Select(name => byName[name]).ToList();
+            SettingsStore.Save(_settings);
+        }
+
+        private void ReorderHomeTiles(string serializedOrder)
+        {
+            var keys = (serializedOrder ?? string.Empty)
+                .Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries)
+                .Select(key => key.Trim())
+                .Where(key => !string.IsNullOrWhiteSpace(key))
+                .ToList();
+            if (keys.Count == 0 ||
+                keys.Count > _settings.Presets.Count + 5 ||
+                keys.Distinct(StringComparer.OrdinalIgnoreCase).Count() != keys.Count)
+                return;
+
+            var allowed = new HashSet<string>(
+                new[] { "builtin:basics", "builtin:all", "action:no-preset", "action:new-preset", "action:document" },
+                StringComparer.OrdinalIgnoreCase);
+            foreach (var preset in _settings.Presets)
+                allowed.Add(HomePresetKey(preset));
+            if (keys.Any(key => !allowed.Contains(key)))
+                return;
+
+            _settings.HomeTileOrder = keys;
             SettingsStore.Save(_settings);
         }
 
@@ -386,26 +422,97 @@ namespace Sieve.UI
     <div><span>Scan changes</span><strong>{_settings.LastScanChanges.Count}</strong><em>since last scan</em></div>
   </section>
   <div class='table-wrap preflight-table'><table><thead><tr><th>Status</th><th>Item</th><th>Detail</th></tr></thead><tbody>{rows}</tbody></table></div>
-  <details class='review'><summary>Recent launch timing</summary>{RenderLaunchHistoryTable()}</details>
+  <details class='review'><summary>Preset startup times</summary>{RenderPresetTimingTable()}</details>
 </div>";
         }
 
         private string RenderHistory()
         {
             return $@"
-<div class='manual'>
-  <header class='manual-head'><div><a class='back' href='/home'>Back</a><h1>Launch history</h1><div class='manual-meta'>Canvas-ready measurements are approximate and stay on this computer.</div></div></header>
-  <div class='table-wrap document-table'>{RenderLaunchHistoryTable()}</div>
+<div class='manual history-page'>
+  <header class='history-head'>
+    <a class='history-back' href='/home' title='Back' aria-label='Back'>&#8592;</a>
+    <div class='history-title'><h1>Preset startup times</h1><div class='manual-meta'>Cold Grasshopper startup time and included managed plugins.</div></div>
+  </header>
+  <section class='benchmark preset-timing-panel'>
+    <header class='benchmark-head'><div><span>Startup measurements</span><strong>Grasshopper presets</strong><em>Only completed cold starts display a time. Start Rhino without opening Grasshopper before measuring.</em></div></header>
+    <div class='benchmark-ranking'>{RenderPresetTimingTable()}</div>
+  </section>
 </div>";
         }
 
-        private string RenderLaunchHistoryTable()
+        private string RenderPresetTimingTable()
         {
-            var records = _settings.LaunchHistory ?? new List<LaunchRecord>();
-            var rows = records.Count == 0
-                ? "<tr><td colspan='5' class='empty-row'>No launch measurements yet.</td></tr>"
-                : string.Join("", records.Select(record => $@"<tr><td>{H(record.Label)}</td><td>{record.PluginCount}</td><td>{H(record.Status)}</td><td>{(record.CanvasReadyMilliseconds > 0 ? (record.CanvasReadyMilliseconds / 1000d).ToString("0.0") + " s" : "-")}</td><td>{H(FormatLocalTime(record.StartedUtc))}</td></tr>"));
-            return $"<table><thead><tr><th>Launch</th><th>Files</th><th>Status</th><th>Canvas ready</th><th>Started</th></tr></thead><tbody>{rows}</tbody></table>";
+            var valid = (_settings.LaunchHistory ?? new List<LaunchRecord>())
+                .Where(record => record != null &&
+                    record.MeasurementVersion >= 2 &&
+                    record.IsColdStart &&
+                    record.CanvasReadyMilliseconds > 0 &&
+                    string.Equals(record.Status, "Canvas ready", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            var groups = BuildGroups();
+            var grasshopperRunning = LaunchTracker.IsGrasshopperRunning();
+            var timingRows = new List<PresetTimingRow>
+            {
+                new PresetTimingRow
+                {
+                    Name = "Basics",
+                    LaunchLabel = "Basics",
+                    PluginCount = 0,
+                    MeasureUrl = "/basics"
+                },
+                new PresetTimingRow
+                {
+                    Name = "All plugins",
+                    LaunchLabel = "All plugins",
+                    PluginCount = groups.Count,
+                    MeasureUrl = "/all"
+                }
+            };
+
+            timingRows.AddRange(_settings.Presets.Select(preset => new PresetTimingRow
+            {
+                Name = preset.Name,
+                IconMarkup = PresetIconMarkup(PresetIcon(preset)),
+                LaunchLabel = "Preset / " + preset.Name,
+                PluginCount = groups.Count(group => group.Variants.Any(candidate =>
+                    preset.PluginPaths.Contains(candidate.OriginalPath, StringComparer.OrdinalIgnoreCase))),
+                MeasureUrl = "/apply-preset?name=" + Url(preset.Name) + "&launch=1"
+            }));
+
+            var rows = string.Join("", timingRows.Select(row =>
+            {
+                var samples = valid.Where(record => string.Equals(record.Label, row.LaunchLabel, StringComparison.OrdinalIgnoreCase)).ToList();
+                var milliseconds = MedianMilliseconds(samples);
+                var time = milliseconds > 0
+                    ? $"<strong>{FormatBenchmarkSeconds(milliseconds)}</strong>"
+                    : grasshopperRunning
+                        ? "<span class='timing-unavailable'>Restart Rhino to measure</span>"
+                        : $"<a class='timing-measure' href='{Attr(row.MeasureUrl)}'>Measure now</a>";
+                var icon = string.IsNullOrWhiteSpace(row.IconMarkup)
+                    ? string.Empty
+                    : row.IconMarkup;
+                return $@"<tr><td><span class='timing-preset-name'>{icon}<strong>{H(row.Name)}</strong></span></td><td>{time}</td><td>{row.PluginCount}</td></tr>";
+            }));
+
+            return $"<table class='timing-table'><colgroup><col class='timing-name-column'><col class='timing-time-column'><col class='timing-count-column'></colgroup><thead><tr><th>Preset</th><th>Startup time</th><th>Plugins</th></tr></thead><tbody>{rows}</tbody></table>";
+        }
+
+        private static double MedianMilliseconds(IReadOnlyCollection<LaunchRecord> records)
+        {
+            if (records == null || records.Count == 0)
+                return 0;
+
+            var values = records.Select(record => (double)record.CanvasReadyMilliseconds).OrderBy(value => value).ToList();
+            var middle = values.Count / 2;
+            return values.Count % 2 == 0
+                ? (values[middle - 1] + values[middle]) / 2d
+                : values[middle];
+        }
+
+        private static string FormatBenchmarkSeconds(double milliseconds)
+        {
+            return (milliseconds / 1000d).ToString("0.0", CultureInfo.InvariantCulture) + " s";
         }
 
         private string RenderPluginDetails()
@@ -503,21 +610,22 @@ namespace Sieve.UI
                 $"<div><strong>{H(change.Kind)}</strong><span>{H(change.PluginName)}</span><small>{H(change.Detail)}</small></div>")) + "</div>";
         }
 
-        private static string FormatLocalTime(string value)
-        {
-            return DateTime.TryParse(value, out var time) ? time.ToLocalTime().ToString("g") : string.Empty;
-        }
-
         private static string FeatureCss()
         {
             return @"
-.pin-dot{display:inline-grid;place-items:center;min-width:28px;height:24px;border:1.5px solid #111;border-radius:999px;background:#fff;font-size:10px;font-weight:900}.pin-dot.pinned{background:#111;color:#fff}.plugin-link:hover strong{text-decoration:underline}.preflight-summary{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:14px 24px}.preflight-summary>div{min-height:96px;border:1.5px solid #111;border-radius:12px;padding:12px;background:#fff;display:flex;flex-direction:column;justify-content:space-between}.preflight-summary span,.detail-grid span,.document-recommendation span{font-size:10px;text-transform:uppercase;letter-spacing:.08em;color:#555}.preflight-summary strong{font-size:30px;line-height:1}.preflight-summary em{font-style:normal;font-size:11px;color:#666}.preflight-table{max-height:360px}.preflight-table tr.missing td:first-child{color:#b51d16}.preflight-table tr.closest td:first-child,.preflight-table tr.check td:first-child{color:#966d00}.preflight-table tr.ready td:first-child,.preflight-table tr.pinned td:first-child,.preflight-table tr.resolved td:first-child{color:#147468}.document-recommendation{margin:14px 24px;border:1.5px solid #111;border-radius:14px;padding:11px 12px;background:#fff;display:flex;align-items:center;gap:10px}.document-recommendation strong{display:inline-flex;align-items:center;gap:6px;flex:1;font-size:14px}.document-recommendation a,.association-list a{border:1.5px solid #111;border-radius:999px;padding:6px 10px;font-size:11px;font-weight:800}.association-list{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}.association-list a{display:inline-flex;gap:5px;align-items:center;background:#fff}.plugin-detail-head{margin:14px 24px;display:flex;gap:10px;align-items:center}.plugin-detail-head .mono-icon{width:46px;height:46px;border-radius:12px}.plugin-detail-head div{display:flex;flex-direction:column;gap:3px}.plugin-detail-head strong{font-size:15px}.plugin-detail-head span{font-size:12px;color:#666}.detail-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:14px 24px}.detail-grid>div{border-top:1.5px solid #111;padding:9px 0;display:flex;flex-direction:column;gap:5px}.detail-grid strong{font-size:13px;line-height:1.35}.folder-list{margin:8px 0 0;padding-left:18px;font-size:12px;line-height:1.7}.scan-changes{display:grid;gap:5px;margin-top:12px}.scan-changes>div{display:grid;grid-template-columns:64px minmax(120px,1fr) minmax(160px,2fr);gap:8px;border-top:1px solid #d8d8d3;padding:6px 0;font-size:11px}.scan-changes strong{text-transform:uppercase;letter-spacing:.06em}.scan-changes small{color:#666;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}@media(max-width:700px){.preflight-summary,.detail-grid{grid-template-columns:1fr}.document-recommendation{align-items:flex-start;flex-wrap:wrap}.scan-changes>div{grid-template-columns:56px 1fr}.scan-changes small{grid-column:2}.preset-pill{max-width:100%;overflow-x:auto}}";
+.pin-dot{display:inline-grid;place-items:center;min-width:28px;height:24px;border:1.5px solid #111;border-radius:999px;background:#fff;font-size:10px;font-weight:900}.pin-dot.pinned{background:#111;color:#fff}.plugin-link:hover strong{text-decoration:underline}.preflight-summary{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:14px 24px}.preflight-summary>div{min-height:96px;border:1.5px solid #111;border-radius:12px;padding:12px;background:#fff;display:flex;flex-direction:column;justify-content:space-between}.preflight-summary span,.detail-grid span,.document-recommendation span{font-size:10px;text-transform:uppercase;letter-spacing:.08em;color:#555}.preflight-summary strong{font-size:30px;line-height:1}.preflight-summary em{font-style:normal;font-size:11px;color:#666}.preflight-table{max-height:360px}.preflight-table tr.missing td:first-child{color:#b51d16}.preflight-table tr.closest td:first-child,.preflight-table tr.check td:first-child{color:#966d00}.preflight-table tr.ready td:first-child,.preflight-table tr.pinned td:first-child,.preflight-table tr.resolved td:first-child{color:#147468}.compatibility{margin:14px 24px;display:grid;grid-template-columns:minmax(0,1.45fr) minmax(300px,1fr);gap:18px;align-items:stretch;border:2px solid #111;border-radius:18px;padding:16px;background:#fff;box-shadow:5px 5px 0 #111}.compatibility-status{display:flex;flex-direction:column;justify-content:center;gap:5px;padding-left:13px;border-left:7px solid #147468}.compatibility-review .compatibility-status{border-left-color:#b07900}.compatibility-missing .compatibility-status{border-left-color:#b51d16}.compatibility-unknown .compatibility-status{border-left-color:#666}.compatibility-status>span{font-size:10px;font-weight:900;letter-spacing:.11em;text-transform:uppercase;color:#555}.compatibility-status>strong{font-size:27px;line-height:1;font-weight:950}.compatibility-status>em{font-size:11px;font-style:normal;line-height:1.4;color:#666}.compatibility-counts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border:1.5px solid #111;border-radius:12px;overflow:hidden;background:#f7f7f4}.compatibility-counts>div{min-height:78px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;border-left:1px solid #c9c9c4}.compatibility-counts>div:first-child{border-left:0}.compatibility-counts strong{font-size:26px;line-height:1}.compatibility-counts span{font-size:9px;font-weight:850;letter-spacing:.08em;text-transform:uppercase;color:#555}.document-table tr.matched td:first-child{color:#147468;font-weight:850}.document-table tr.closest td:first-child{color:#966d00;font-weight:850}.document-table tr.missing td:first-child{color:#b51d16;font-weight:850}.unavailable-action{display:inline-flex;align-items:center;border:1.5px dashed #777;border-radius:999px;padding:7px 12px;color:#666;font-size:11px;font-weight:800}.document-recommendation{margin:14px 24px;border:1.5px solid #111;border-radius:14px;padding:11px 12px;background:#fff;display:flex;align-items:center;gap:10px}.document-recommendation strong{display:inline-flex;align-items:center;gap:6px;flex:1;font-size:14px}.document-recommendation a,.association-list a{border:1.5px solid #111;border-radius:999px;padding:6px 10px;font-size:11px;font-weight:800}.association-list{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}.association-list a{display:inline-flex;gap:5px;align-items:center;background:#fff}.plugin-detail-head{margin:14px 24px;display:flex;gap:10px;align-items:center}.plugin-detail-head .mono-icon{width:46px;height:46px;border-radius:12px}.plugin-detail-head div{display:flex;flex-direction:column;gap:3px}.plugin-detail-head strong{font-size:15px}.plugin-detail-head span{font-size:12px;color:#666}.detail-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:14px 24px}.detail-grid>div{border-top:1.5px solid #111;padding:9px 0;display:flex;flex-direction:column;gap:5px}.detail-grid strong{font-size:13px;line-height:1.35}.folder-list{margin:8px 0 0;padding-left:18px;font-size:12px;line-height:1.7}.scan-changes{display:grid;gap:5px;margin-top:12px}.scan-changes>div{display:grid;grid-template-columns:64px minmax(120px,1fr) minmax(160px,2fr);gap:8px;border-top:1px solid #d8d8d3;padding:6px 0;font-size:11px}.scan-changes strong{text-transform:uppercase;letter-spacing:.06em}.scan-changes small{color:#666;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}@media(max-width:700px){.preflight-summary,.detail-grid,.compatibility{grid-template-columns:1fr}.compatibility-counts{min-width:0}.document-recommendation{align-items:flex-start;flex-wrap:wrap}.scan-changes>div{grid-template-columns:56px 1fr}.scan-changes small{grid-column:2}.preset-pill{max-width:100%;overflow-x:auto}}";
         }
 
         private static string PluginDetailCss()
         {
             return @"
 .plugin-details-page{background-color:#f8f8f6;background-image:radial-gradient(rgba(0,0,0,.16) .7px,transparent .8px);background-size:9px 9px}.plugin-details-page .manual-head{background-color:rgba(248,248,246,.97)}.release-panel{margin:12px 24px 18px;padding-top:10px;border-top:1.5px solid #111}.release-panel>header{display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin-bottom:8px}.release-panel>header span,.file-category>header span{color:#666;font-size:9px;font-weight:800;letter-spacing:.1em;text-transform:uppercase}.release-panel>header strong{font-size:12px}.release-choices{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}.release-choice{display:flex;min-height:86px;flex-direction:column;justify-content:space-between;padding:9px;border:1.5px solid #111;border-radius:8px;background:#fff;box-shadow:2px 2px 0 #111;transition:transform .12s ease,box-shadow .12s ease}.release-choice:hover{transform:translate(1px,1px);box-shadow:1px 1px 0 #111}.release-choice.active{background:#111;color:#fff}.release-choice span{font-size:8px;letter-spacing:.09em;text-transform:uppercase;opacity:.7}.release-choice strong{font-size:17px}.release-choice em{font-size:9px;font-style:normal;line-height:1.3;opacity:.68}.plugin-file-categories{margin:0 24px}.file-category{padding:12px 0 16px;border-top:1.5px solid #111}.file-category>header{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}.file-category>header div{display:flex;align-items:baseline;gap:9px}.file-category h2{margin:0;font-size:16px}.file-category>header>strong{display:grid;min-width:25px;height:25px;place-items:center;border:1.5px solid #111;border-radius:50%;font-size:10px}.detail-file-table{overflow:auto;border:1.5px solid #111;border-radius:8px;background:#fff}.detail-file-table table{min-width:850px}.detail-file-table th{padding:7px 9px;font-size:9px}.detail-file-table td{padding:7px 9px;font-size:10px}.detail-file-table td:nth-child(2){min-width:155px}.detail-file-table td:nth-child(2) strong,.detail-file-table td:nth-child(2) small{display:block}.detail-file-table td:nth-child(2) small{margin-top:2px;color:#777;font-size:9px}.detail-file-table .path-cell{max-width:460px}.detail-file-table tr.active-file{background:#ededeb}.file-status{font-size:9px;font-weight:800;text-transform:uppercase}.active-file .file-status{color:#147468}.detail-file-table td:last-child{text-align:right}.detail-file-table td:last-child a,.file-selected{display:inline-block;padding:4px 7px;border:1px solid #111;border-radius:999px;font-size:9px;font-weight:800;white-space:nowrap}.detail-file-table td:last-child a:hover{background:#111;color:#fff}.file-selected{border-color:transparent;color:#147468}@media(max-width:900px){.release-choices{grid-template-columns:repeat(2,minmax(0,1fr))}}";
+        }
+
+        private static string HistoryCss()
+        {
+            return @"
+.history-page{height:100vh;min-height:0;overflow:hidden;background-color:#f8f8f6;background-image:radial-gradient(rgba(0,0,0,.17) .7px,transparent .8px);background-size:9px 9px;padding-bottom:0}.history-head{display:flex;height:82px;align-items:stretch;gap:12px;padding:10px 24px;border-bottom:1.5px solid #111;background-color:rgba(248,248,246,.94);background-image:radial-gradient(rgba(0,0,0,.18) .7px,transparent .8px);background-size:9px 9px}.history-back{display:grid;width:62px;min-width:62px;height:62px;place-items:center;border:1.5px solid #111;border-radius:8px;background:#fff;font-size:24px;font-weight:500;box-shadow:3px 3px 0 #111;transition:transform .12s ease,box-shadow .12s ease,background .12s ease,color .12s ease}.history-back:hover{transform:translate(2px,2px);box-shadow:1px 1px 0 #111;background:#111;color:#fff}.history-title{display:flex;min-width:0;flex-direction:column;justify-content:center}.history-title h1{overflow:hidden;margin:0;font-size:30px;line-height:1;text-overflow:ellipsis;white-space:nowrap}.history-title .manual-meta{margin-top:7px}.history-page .preset-timing-panel{height:calc(100vh - 102px);margin:10px 24px 10px;display:flex;min-height:220px;flex-direction:column}.history-page .benchmark-head{flex:0 0 auto;padding:11px 15px}.history-page .benchmark-head strong{font-size:18px}.history-page .benchmark-head em{font-size:9px}.history-page .benchmark-ranking{min-height:0;flex:1;overflow:auto}.timing-table{table-layout:fixed}.timing-name-column{width:36%}.timing-time-column{width:42%}.timing-count-column{width:22%}.timing-table th:last-child,.timing-table td:last-child{text-align:center}.timing-preset-name{display:flex;min-width:0;align-items:center;gap:8px}.timing-preset-name .preset-icon{width:23px;height:23px;flex:0 0 23px}.timing-preset-name strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}@media(max-width:700px){.history-head{height:74px;padding:8px 14px}.history-back{width:56px;min-width:56px;height:56px}.history-title h1{font-size:23px}.history-title .manual-meta{font-size:8px}.history-page .preset-timing-panel{height:calc(100vh - 90px);margin:8px 14px}.timing-name-column{width:45%}.timing-time-column{width:38%}.timing-count-column{width:17%}}";
         }
 
         private sealed class ImportedPreset
@@ -527,6 +635,15 @@ namespace Sieve.UI
             public string Description { get; set; } = string.Empty;
             public List<string> PluginPaths { get; } = new List<string>();
             public List<string> ProjectFolders { get; } = new List<string>();
+        }
+
+        private sealed class PresetTimingRow
+        {
+            public string Name { get; set; } = string.Empty;
+            public string IconMarkup { get; set; } = string.Empty;
+            public string LaunchLabel { get; set; } = string.Empty;
+            public int PluginCount { get; set; }
+            public string MeasureUrl { get; set; } = string.Empty;
         }
 
         private sealed class PreflightItem

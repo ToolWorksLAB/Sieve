@@ -1,13 +1,8 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 	
   <PropertyGroup>
-    <!-- Select the framework(s) you wish to target.
-        Rhino 6: net45
-        Rhino 7: net48
-        Rhino 8 Windows: net48, net7.0, net7.0-windows, net7.0-windows10.0.22000.0, etc
-        Rhino 8 Mac: net7.0, net7.0-macos, net7.0-macos12.0, etc
-    -->
-    <TargetFramework>net7.0</TargetFramework>
+    <!-- Rhino 8.20+ uses .NET 8 on Windows and macOS. -->
+    <TargetFramework>net8.0</TargetFramework>
     <EnableDynamicLoading>true</EnableDynamicLoading>
     <TargetExt>.rhp</TargetExt>
     <NoWarn>NU1701</NoWarn>
@@ -15,7 +10,7 @@
   
   <PropertyGroup>
     <!-- Specifies information for Assembly and Yak -->
-    <Version>1.0</Version>
+    <Version>1.0.0-rc.1</Version>
     <Title>Sieve</Title>
     <Company>Sieve Authors</Company>
     <Description>Grasshopper plugin load manager and preset launcher.</Description>
@@ -26,12 +21,12 @@
   </ItemGroup>
 
   <ItemGroup>
-    <Compile Remove="obj\**\*.cs" />
+    <Compile Remove="obj/**/*.cs" />
   </ItemGroup>
 
   <ItemGroup>
-    <EmbeddedResource Include="Assets\Sieve_Food4RhinoLogo.png" LogicalName="Sieve.BrandLogo.png" />
-    <EmbeddedResource Include="EmbeddedResources\streamline-core-solid---free--500x500-PNG\*.png" LogicalName="Sieve.PresetIcons.%(Filename)%(Extension)" />
+    <EmbeddedResource Include="Assets/Sieve_Food4RhinoLogo.png" LogicalName="Sieve.BrandLogo.png" />
+    <EmbeddedResource Include="EmbeddedResources/streamline-core-solid---free--500x500-PNG/*.png" LogicalName="Sieve.PresetIcons.%(Filename)%(Extension)" />
   </ItemGroup>
   
 </Project>

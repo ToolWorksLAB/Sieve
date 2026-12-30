@@ -11,6 +11,7 @@ namespace Sieve.Models
         public string OriginalPath { get; set; } = string.Empty;
         public string CurrentPath { get; set; } = string.Empty;
         public string Name { get; set; } = string.Empty;
+        public string AssemblyName { get; set; } = string.Empty;
         public string Version { get; set; } = string.Empty;
         public string Kind { get; set; } = string.Empty;
         public string SourceRoot { get; set; } = string.Empty;

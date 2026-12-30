@@ -19,7 +19,7 @@ namespace Sieve
         protected override Result RunCommand(RhinoDoc doc, RunMode mode)
         {
             var dialog = new SieveDialog();
-            dialog.ShowModal(Rhino.UI.RhinoEtoApp.MainWindow);
+            dialog.ShowModal(Rhino.UI.RhinoEtoApp.MainWindowForDocument(doc));
             return Result.Success;
         }
     }

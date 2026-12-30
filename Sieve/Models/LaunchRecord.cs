@@ -7,6 +7,8 @@ namespace Sieve.Models
         public string Label { get; set; } = string.Empty;
         public int PluginCount { get; set; }
         public long CanvasReadyMilliseconds { get; set; }
+        public bool IsColdStart { get; set; }
+        public int MeasurementVersion { get; set; }
         public string Status { get; set; } = string.Empty;
     }
 }

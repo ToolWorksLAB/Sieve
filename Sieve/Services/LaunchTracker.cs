@@ -8,17 +8,31 @@ namespace Sieve.Services
 {
     internal static class LaunchTracker
     {
+        private const int CurrentMeasurementVersion = 2;
+
         public static void WatchForCanvas(string label, int pluginCount)
         {
             var started = DateTime.UtcNow;
+            var isColdStart = !IsCanvasAvailable();
             var record = new LaunchRecord
             {
                 StartedUtc = started.ToString("O"),
                 Label = label ?? "Manual",
                 PluginCount = pluginCount,
-                Status = "Waiting for canvas"
+                IsColdStart = isColdStart,
+                MeasurementVersion = CurrentMeasurementVersion,
+                Status = isColdStart ? "Starting Grasshopper" : "Warm launch"
             };
             Save(record);
+
+            if (!isColdStart)
+            {
+                record.CompletedUtc = DateTime.UtcNow.ToString("O");
+                record.CanvasReadyMilliseconds = 0;
+                record.Status = "Not measured — Grasshopper already running";
+                Save(record);
+                return;
+            }
 
             EventHandler idleHandler = null;
             idleHandler = (_, _) =>
@@ -30,7 +44,7 @@ namespace Sieve.Services
                 RhinoApp.Idle -= idleHandler;
                 record.CompletedUtc = DateTime.UtcNow.ToString("O");
                 record.CanvasReadyMilliseconds = (long)elapsed.TotalMilliseconds;
-                record.Status = IsCanvasAvailable() ? "Canvas ready" : "No canvas signal";
+                record.Status = IsCanvasAvailable() ? "Canvas ready" : "Measurement failed — no canvas signal";
                 Save(record);
                 if (IsCanvasAvailable())
                     GrasshopperIconCache.CaptureLoadedLibraryIcons();
@@ -54,16 +68,35 @@ namespace Sieve.Services
             }
         }
 
+        public static bool IsGrasshopperRunning()
+        {
+            return IsCanvasAvailable();
+        }
+
+        public static bool IsGrasshopperLoaded()
+        {
+            try
+            {
+                return AppDomain.CurrentDomain.GetAssemblies()
+                    .Any(item => string.Equals(item.GetName().Name, "Grasshopper", StringComparison.OrdinalIgnoreCase));
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private static void Save(LaunchRecord record)
         {
             try
             {
-                var settings = SettingsStore.Load();
-                settings.LaunchHistory ??= new System.Collections.Generic.List<LaunchRecord>();
-                settings.LaunchHistory.RemoveAll(item => string.Equals(item.StartedUtc, record.StartedUtc, StringComparison.Ordinal));
-                settings.LaunchHistory.Insert(0, record);
-                settings.LaunchHistory = settings.LaunchHistory.Take(16).ToList();
-                SettingsStore.Save(settings);
+                SettingsStore.Update(settings =>
+                {
+                    settings.LaunchHistory ??= new System.Collections.Generic.List<LaunchRecord>();
+                    settings.LaunchHistory.RemoveAll(item => string.Equals(item.StartedUtc, record.StartedUtc, StringComparison.Ordinal));
+                    settings.LaunchHistory.Insert(0, record);
+                    settings.LaunchHistory = settings.LaunchHistory.Take(40).ToList();
+                });
             }
             catch
             {

@@ -56,34 +56,35 @@ namespace Sieve.Services
                 if (captured.Count == 0)
                     return 0;
 
-                var settings = SettingsStore.Load();
-                settings.PluginIconCache ??= new List<PluginIconCacheEntry>();
-                foreach (var entry in captured)
+                SettingsStore.Update(settings =>
                 {
-                    var existing = settings.PluginIconCache.FirstOrDefault(item =>
-                        !string.IsNullOrWhiteSpace(entry.PluginPath) &&
-                        string.Equals(item.PluginPath, entry.PluginPath, StringComparison.OrdinalIgnoreCase));
-                    existing ??= settings.PluginIconCache.FirstOrDefault(item =>
-                        string.IsNullOrWhiteSpace(entry.PluginPath) &&
-                        string.Equals(item.LibraryName, entry.LibraryName, StringComparison.OrdinalIgnoreCase));
-
-                    if (existing == null)
-                        settings.PluginIconCache.Add(entry);
-                    else
+                    settings.PluginIconCache ??= new List<PluginIconCacheEntry>();
+                    foreach (var entry in captured)
                     {
-                        existing.PluginPath = entry.PluginPath;
-                        existing.LibraryName = entry.LibraryName;
-                        existing.IconDataUrl = entry.IconDataUrl;
-                        existing.CapturedUtc = entry.CapturedUtc;
-                    }
-                }
+                        var existing = settings.PluginIconCache.FirstOrDefault(item =>
+                            !string.IsNullOrWhiteSpace(entry.PluginPath) &&
+                            string.Equals(item.PluginPath, entry.PluginPath, StringComparison.OrdinalIgnoreCase));
+                        existing ??= settings.PluginIconCache.FirstOrDefault(item =>
+                            string.IsNullOrWhiteSpace(entry.PluginPath) &&
+                            string.Equals(item.LibraryName, entry.LibraryName, StringComparison.OrdinalIgnoreCase));
 
-                settings.PluginIconCache = settings.PluginIconCache
-                    .Where(entry => IsSafeDataUrl(entry.IconDataUrl))
-                    .OrderByDescending(entry => entry.CapturedUtc, StringComparer.Ordinal)
-                    .Take(256)
-                    .ToList();
-                SettingsStore.Save(settings);
+                        if (existing == null)
+                            settings.PluginIconCache.Add(entry);
+                        else
+                        {
+                            existing.PluginPath = entry.PluginPath;
+                            existing.LibraryName = entry.LibraryName;
+                            existing.IconDataUrl = entry.IconDataUrl;
+                            existing.CapturedUtc = entry.CapturedUtc;
+                        }
+                    }
+
+                    settings.PluginIconCache = settings.PluginIconCache
+                        .Where(entry => IsSafeDataUrl(entry.IconDataUrl))
+                        .OrderByDescending(entry => entry.CapturedUtc, StringComparer.Ordinal)
+                        .Take(256)
+                        .ToList();
+                });
                 return captured.Count;
             }
             catch
