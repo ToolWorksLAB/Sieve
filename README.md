@@ -6,7 +6,7 @@ Sieve is a Rhino 8 utility plugin for launching Grasshopper with a controlled se
 
 Sieve targets Rhino **8.20 or newer** with the .NET runtime on Windows and macOS. On Windows, select .NET Core with `SetDotNetRuntime` if Rhino is using .NET Framework. [Rhino runtime guide](https://developer.rhino3d.com/guides/rhinocommon/moving-to-dotnet-core/)
 
-1. Download the `.yak` installer from the [Sieve release](https://github.com/ToolWorksLAB/Sieve/releases/tag/v1.0.0-rc.1). The raw `Sieve.rhp` is available on the same page.
+1. Download the Rhino 8 `.yak` installer from [Sieve releases](https://github.com/ToolWorksLAB/Sieve/releases).
 2. Drag the `.yak` file onto a running Rhino 8 window. You can also run `_-PackageManager _Install "<full path to the .yak file>"` in Rhino. [McNeel’s installation instructions](https://discourse.mcneel.com/t/rhino-for-mac-drag-drop-install-for-yak-files/164505/5)
 3. Restart Rhino and run `Sieve` before opening Grasshopper.
 
