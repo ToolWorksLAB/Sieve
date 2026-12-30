@@ -35,21 +35,24 @@ namespace Sieve.Services
                     Name = preset.Name,
                     Icon = preset.Icon,
                     Description = preset.Description,
-                    Plugins = preset.PluginPaths
-                        .Where(path => !string.IsNullOrWhiteSpace(path))
-                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                    Plugins = DistinctPluginPaths(preset.PluginPaths)
                         .Select(path => CreatePluginReference(path, installed))
                         .ToList()
                 });
             }
 
-            package.PinnedPlugins = (settings?.PinnedPluginPaths ?? new List<string>())
-                .Where(path => !string.IsNullOrWhiteSpace(path))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
+            package.PinnedPlugins = DistinctPluginPaths(settings?.PinnedPluginPaths)
                 .Select(path => CreatePluginReference(path, installed))
                 .ToList();
 
             return package;
+        }
+
+        internal static IEnumerable<string> DistinctPluginPaths(IEnumerable<string> paths)
+        {
+            return (paths ?? Enumerable.Empty<string>())
+                .Where(path => !string.IsNullOrWhiteSpace(path))
+                .Distinct(StringComparer.OrdinalIgnoreCase);
         }
 
         public static string Serialize(SievePackage package)

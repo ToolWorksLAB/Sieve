@@ -25,6 +25,12 @@ To build the plug-in, run `dotnet build Sieve/Sieve.csproj --configuration Relea
 
 Sieve blocks unselected candidates by renaming the loadable file with a `.sieve-disabled` suffix before Grasshopper starts. On Rhino shutdown, Sieve tries to restore plugins that can be enabled automatically. If Rhino crashes or is force-closed, reopen Rhino, run `Sieve`, and press `Restore`. Files with a known startup blocker stay disabled until the underlying issue is resolved.
 
+## Export and import presets
+
+Open the **⋮** menu on a preset and choose **Export package** to save an importable `.sievepack`. It includes that preset’s name, icon, description, selected plug-ins, and available companion files. Use **Export summary (.txt)** for a readable list.
+
+Use **Import package** in Sieve’s Settings to install a package and add its preset. Settings also has an export for the full library, including pins. Share third-party files only when their licenses permit redistribution.
+
 ## Important constraint
 
 Grasshopper cannot unload assemblies that are already initialized in the current Rhino process. Sieve should be used before opening Grasshopper in a fresh Rhino session. Once Grasshopper has loaded a plugin, disabling that plugin affects the next Grasshopper startup, not the already-running session.

@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
 using System.Security.Cryptography;
 using System.Text;
 using Sieve.Models;
@@ -21,30 +23,50 @@ namespace Sieve.Services
             SieveSettings settings,
             IEnumerable<PluginCandidate> candidates)
         {
+            return CreateArchive(destination, settings, candidates, requirePluginFiles: false);
+        }
+
+        public static SievePackage CreatePresetArchive(
+            string destination,
+            SievePreset preset,
+            IEnumerable<PluginCandidate> candidates)
+        {
+            ArgumentNullException.ThrowIfNull(preset);
+            var selection = new SieveSettings { Presets = new List<SievePreset> { preset } };
+            return CreateArchive(destination, selection, candidates, requirePluginFiles: true);
+        }
+
+        private static SievePackage CreateArchive(
+            string destination,
+            SieveSettings settings,
+            IEnumerable<PluginCandidate> candidates,
+            bool requirePluginFiles)
+        {
             var installed = (candidates ?? Enumerable.Empty<PluginCandidate>()).ToList();
             var package = SievePackageService.Create(settings, installed);
-            package.FormatVersion = SievePackageService.CurrentFormatVersion;
             var sourcePlans = new List<PayloadSourcePlan>();
-            var referencedPaths = (settings?.Presets ?? new List<SievePreset>())
-                .SelectMany(preset => preset.PluginPaths ?? new List<string>())
-                .Concat(settings?.PinnedPluginPaths ?? new List<string>())
-                .Where(path => !string.IsNullOrWhiteSpace(path))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToList();
+            var referencesByPath = (settings?.Presets ?? new List<SievePreset>())
+                .SelectMany((preset, index) => SievePackageService.DistinctPluginPaths(preset.PluginPaths)
+                    .Zip(package.Presets[index].Plugins))
+                .Concat(SievePackageService.DistinctPluginPaths(settings?.PinnedPluginPaths).Zip(package.PinnedPlugins))
+                .ToLookup(pair => pair.First, pair => pair.Second, StringComparer.OrdinalIgnoreCase);
+            var candidatesByPath = installed.ToLookup(candidate => candidate.OriginalPath, StringComparer.OrdinalIgnoreCase);
+            var unavailable = new List<string>();
 
-            foreach (var path in referencedPaths)
+            foreach (var references in referencesByPath)
             {
-                var candidate = installed.FirstOrDefault(item =>
-                    string.Equals(item.OriginalPath, path, StringComparison.OrdinalIgnoreCase));
-                if (candidate == null)
-                    continue;
-
-                var mainFile = FirstExistingPath(candidate.CurrentPath, candidate.OriginalPath);
+                var candidate = candidatesByPath[references.Key].FirstOrDefault();
+                var mainFile = candidate == null ? string.Empty : FirstExistingPath(
+                    candidate.OriginalPath, candidate.OriginalPath + PluginCandidate.DisabledSuffix);
                 if (string.IsNullOrWhiteSpace(mainFile))
+                {
+                    if (requirePluginFiles)
+                        unavailable.Add(Path.GetFileName(references.Key));
                     continue;
+                }
 
                 var payloadId = $"p{sourcePlans.Count + 1:0000}-{SafeSegment(candidate.Name, "plugin")}";
-                var files = CollectPayloadFiles(candidate, mainFile);
+                var files = CollectPayloadFiles(candidate, mainFile, includeSiblingPlugins: !requirePluginFiles);
                 if (files.Count == 0)
                     continue;
 
@@ -74,8 +96,16 @@ namespace Sieve.Services
 
                 package.Payloads.Add(payload);
                 sourcePlans.Add(new PayloadSourcePlan { Payload = payload, Files = files });
-                foreach (var reference in AllPluginReferences(package).Where(reference => MatchesCandidate(reference, candidate)))
+                foreach (var reference in references)
                     reference.PayloadId = payloadId;
+            }
+
+            if (unavailable.Count > 0)
+            {
+                var names = string.Join(", ", unavailable.Take(5));
+                if (unavailable.Count > 5)
+                    names += $" and {unavailable.Count - 5} more";
+                throw new InvalidDataException($"Scan or reinstall the missing preset files before exporting: {names}.");
             }
 
             ValidatePayloadLimits(package);
@@ -275,7 +305,10 @@ namespace Sieve.Services
             }
         }
 
-        private static List<PayloadSourceFile> CollectPayloadFiles(PluginCandidate candidate, string mainFile)
+        private static List<PayloadSourceFile> CollectPayloadFiles(
+            PluginCandidate candidate,
+            string mainFile,
+            bool includeSiblingPlugins)
         {
             var folder = Path.GetDirectoryName(mainFile) ?? string.Empty;
             var root = candidate.SourceRoot ?? string.Empty;
@@ -290,9 +323,12 @@ namespace Sieve.Services
 
             foreach (var file in files.Where(File.Exists))
             {
-                var relative = includeFolder ? Path.GetRelativePath(folder, file) : Path.GetFileName(file);
-                if (string.Equals(file, mainFile, StringComparison.OrdinalIgnoreCase))
-                    relative = Path.GetFileName(candidate.OriginalPath);
+                var isMain = string.Equals(file, mainFile, StringComparison.OrdinalIgnoreCase);
+                if (!isMain && !includeSiblingPlugins && PluginPolicy.IsLoadableExtension(file))
+                    continue;
+
+                var relative = isMain ? Path.GetFileName(candidate.OriginalPath)
+                    : includeFolder ? Path.GetRelativePath(folder, file) : Path.GetFileName(file);
                 result[file] = new PayloadSourceFile { SourcePath = file, RelativePath = relative };
             }
 
@@ -303,6 +339,18 @@ namespace Sieve.Services
                     SourcePath = mainFile,
                     RelativePath = Path.GetFileName(candidate.OriginalPath)
                 };
+            }
+
+            if (!includeFolder && !string.Equals(candidate.Kind, "GHUSER", StringComparison.OrdinalIgnoreCase))
+            {
+                foreach (var dependency in FindSiblingAssemblyDependencies(mainFile, folder))
+                {
+                    result[dependency] = new PayloadSourceFile
+                    {
+                        SourcePath = dependency,
+                        RelativePath = Path.GetFileName(dependency)
+                    };
+                }
             }
 
             if (!includeFolder && PluginPolicy.IsKnownLeafVeinBuild(candidate.OriginalPath))
@@ -325,6 +373,54 @@ namespace Sieve.Services
             return result.Values.ToList();
         }
 
+        private static IEnumerable<string> FindSiblingAssemblyDependencies(string entryFile, string folder)
+        {
+            if (string.IsNullOrEmpty(folder))
+                yield break;
+
+            var libraries = Directory.EnumerateFiles(folder)
+                .Where(file => string.Equals(Path.GetExtension(file), ".dll", StringComparison.OrdinalIgnoreCase) &&
+                    (File.GetAttributes(file) & FileAttributes.ReparsePoint) == 0)
+                .ToLookup(Path.GetFileNameWithoutExtension, StringComparer.OrdinalIgnoreCase);
+            var pending = new Queue<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            pending.Enqueue(entryFile);
+            while (pending.TryDequeue(out var path))
+            {
+                foreach (var name in ReadAssemblyReferences(path))
+                {
+                    foreach (var library in libraries[name])
+                    {
+                        if (!seen.Add(library))
+                            continue;
+
+                        yield return library;
+                        pending.Enqueue(library);
+                    }
+                }
+            }
+        }
+
+        private static IReadOnlyCollection<string> ReadAssemblyReferences(string path)
+        {
+            try
+            {
+                using var stream = File.OpenRead(path);
+                using var reader = new PEReader(stream);
+                if (!reader.HasMetadata)
+                    return Array.Empty<string>();
+
+                var metadata = reader.GetMetadataReader();
+                return metadata.AssemblyReferences
+                    .Select(reference => metadata.GetString(metadata.GetAssemblyReference(reference).Name))
+                    .ToList();
+            }
+            catch (BadImageFormatException)
+            {
+                return Array.Empty<string>();
+            }
+        }
+
         private static IEnumerable<string> EnumerateFilesWithoutReparsePoints(string root)
         {
             var pending = new Stack<string>();
@@ -333,34 +429,16 @@ namespace Sieve.Services
             {
                 var directory = pending.Pop();
                 foreach (var file in Directory.EnumerateFiles(directory))
-                    yield return file;
+                {
+                    if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) == 0)
+                        yield return file;
+                }
                 foreach (var child in Directory.EnumerateDirectories(directory))
                 {
                     if ((File.GetAttributes(child) & FileAttributes.ReparsePoint) == 0)
                         pending.Push(child);
                 }
             }
-        }
-
-        private static IEnumerable<SievePackagePluginReference> AllPluginReferences(SievePackage package)
-        {
-            return package.Presets.SelectMany(preset => preset.Plugins ?? new List<SievePackagePluginReference>())
-                .Concat(package.PinnedPlugins ?? new List<SievePackagePluginReference>());
-        }
-
-        private static bool MatchesCandidate(SievePackagePluginReference reference, PluginCandidate candidate)
-        {
-            if (!string.IsNullOrWhiteSpace(reference.AssemblyName) &&
-                !string.IsNullOrWhiteSpace(candidate.AssemblyName))
-            {
-                if (!string.Equals(reference.AssemblyName, candidate.AssemblyName, StringComparison.OrdinalIgnoreCase))
-                    return false;
-                return string.IsNullOrWhiteSpace(reference.Version) ||
-                    string.IsNullOrWhiteSpace(candidate.Version) ||
-                    string.Equals(reference.Version, candidate.Version, StringComparison.OrdinalIgnoreCase);
-            }
-            return string.Equals(reference.FileName, Path.GetFileName(candidate.OriginalPath), StringComparison.OrdinalIgnoreCase) &&
-                string.Equals(reference.Kind, candidate.Kind, StringComparison.OrdinalIgnoreCase);
         }
 
         private static void ValidatePayloadLimits(SievePackage package)

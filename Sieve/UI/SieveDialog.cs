@@ -568,6 +568,11 @@ namespace Sieve.UI
                         ExportPackageFromServer();
                         _screen = "home";
                         break;
+                    case "/export-preset-package":
+                        if (query.TryGetValue("name", out var packagePresetName))
+                            ExportPresetPackageFromServer(WebUtility.UrlDecode(packagePresetName));
+                        _screen = "home";
+                        break;
                     case "/import-package":
                         ImportPackageFromServer();
                         _screen = "home";
@@ -601,7 +606,7 @@ namespace Sieve.UI
                         break;
                     case "/export-preset":
                         if (query.TryGetValue("name", out var exportName))
-                            ExportPreset(WebUtility.UrlDecode(exportName));
+                            ExportPresetSummary(WebUtility.UrlDecode(exportName));
                         break;
                     case "/add-path":
                         AddPathFromServer();
@@ -1525,7 +1530,7 @@ namespace Sieve.UI
                         Key = key,
                         Markup = $@"<div class='home-tile home-reorder-item preset-home' data-home-key='{Attr(key)}' data-preset='{Attr(preset.Name)}'>
   <a class='home-tile-main' href='/apply-preset?name={Url(preset.Name)}&launch=1'>{PresetIconMarkup(PresetIcon(preset))}<strong>{H(preset.Name)}</strong><em>{H(FirstNonEmpty(preset.Description, preset.PluginPaths.Count + " plugins"))}</em></a>
-  <details class='preset-menu'><summary title='Preset actions' aria-label='Preset actions'>&#8942;</summary><div><a href='/edit-preset?name={Url(preset.Name)}'>Edit</a><a href='/export-preset?name={Url(preset.Name)}'>Export</a><a href='/delete-preset?name={Url(preset.Name)}'>Delete</a></div></details>
+  <details class='preset-menu'><summary title='Preset actions' aria-label='Preset actions'>&#8942;</summary><div><a href='/edit-preset?name={Url(preset.Name)}'>Edit</a><a href='/export-preset-package?name={Url(preset.Name)}'>Export package</a><a href='/export-preset?name={Url(preset.Name)}'>Export summary (.txt)</a><a href='/delete-preset?name={Url(preset.Name)}'>Delete</a></div></details>
 </div>"
                     });
                 }
@@ -2286,7 +2291,7 @@ namespace Sieve.UI
             return true;
         }
 
-        private void ExportPreset(string name)
+        private void ExportPresetSummary(string name)
         {
             var preset = _settings.Presets.FirstOrDefault(item => string.Equals(item.Name, name, StringComparison.OrdinalIgnoreCase));
             if (preset == null)
@@ -2299,7 +2304,7 @@ namespace Sieve.UI
                 {
                     using var dialog = new SaveFileDialog
                     {
-                        Title = "Export Sieve preset",
+                        Title = "Export preset summary",
                         FileName = SafeFileName(preset.Name) + ".txt"
                     };
                     dialog.Filters.Add(new FileFilter("Text files", ".txt"));
@@ -2967,7 +2972,7 @@ namespace Sieve.UI
         private static string PresetMenuCss()
         {
             return @"
-.home-tile-main{display:flex;min-width:0;height:100%;flex-direction:column;justify-content:space-between}.preset-menu{position:absolute;top:8px;right:8px;z-index:5}.preset-menu summary{display:grid;width:26px;height:26px;place-items:center;border:1.5px solid #111;border-radius:8px;background:#f7f7f4;color:#111;cursor:pointer;font-size:19px;font-weight:900;line-height:1;list-style:none}.preset-menu summary::-webkit-details-marker{display:none}.preset-menu[open] summary{background:#111;color:#fff}.preset-menu>div{position:absolute;top:32px;right:0;display:flex;min-width:88px;flex-direction:column;gap:2px;padding:4px;border:1.5px solid #111;border-radius:9px;background:#fff;box-shadow:3px 3px 0 #111}.preset-menu>div a{padding:6px 7px;border-radius:5px;font-size:11px;font-weight:800}.preset-menu>div a:hover{background:#111;color:#fff}.preset-menu>div a:last-child:hover{background:#ba2f24}";
+.home-tile-main{display:flex;min-width:0;height:100%;flex-direction:column;justify-content:space-between}.preset-menu{position:absolute;top:8px;right:8px;z-index:5}.preset-menu summary{display:grid;width:26px;height:26px;place-items:center;border:1.5px solid #111;border-radius:8px;background:#f7f7f4;color:#111;cursor:pointer;font-size:19px;font-weight:900;line-height:1;list-style:none}.preset-menu summary::-webkit-details-marker{display:none}.preset-menu[open] summary{background:#111;color:#fff}.preset-menu>div{position:absolute;top:28px;right:0;display:flex;min-width:132px;flex-direction:column;gap:1px;padding:3px;border:1.5px solid #111;border-radius:9px;background:#fff;box-shadow:3px 3px 0 #111}.preset-menu>div a{padding:4px 7px;border-radius:5px;font-size:11px;line-height:1.2;font-weight:800;white-space:nowrap}.preset-menu>div a:hover{background:#111;color:#fff}.preset-menu>div a:last-child:hover{background:#ba2f24}";
         }
 
         private static string ManualRedesignCss()

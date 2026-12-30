@@ -3,46 +3,84 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using Eto.Forms;
+using Sieve.Models;
 using Sieve.Services;
 
 namespace Sieve.UI
 {
     public sealed partial class SieveDialog
     {
-        private void ExportPackageFromServer()
+        private void ExportPresetPackageFromServer(string name)
         {
-            var wait = new ManualResetEventSlim(false);
-            string selected = null;
-            Application.Instance.AsyncInvoke(() =>
+            var preset = _settings.Presets.FirstOrDefault(item =>
+                string.Equals(item.Name, name, StringComparison.OrdinalIgnoreCase));
+            if (preset == null)
             {
-                using var dialog = new SaveFileDialog
-                {
-                    Title = "Export Sieve package",
-                    FileName = "Sieve-presets.sievepack"
-                };
-                dialog.Filters.Add(new FileFilter("Sieve package", ".sievepack"));
-                if (dialog.ShowDialog(PackageDialogOwner) == DialogResult.Ok)
-                    selected = dialog.FileName;
-                wait.Set();
-            });
-            wait.Wait();
-
-            if (string.IsNullOrWhiteSpace(selected))
+                _packageNotice = "This preset is no longer available.";
                 return;
+            }
 
+            ExportPackageFromServer(preset);
+        }
+
+        private void ExportPackageFromServer(SievePreset preset = null)
+        {
+            if (_isScanning)
+            {
+                _packageNotice = "Wait for the current plugin scan to finish before exporting a package.";
+                return;
+            }
+
+            _packageNotice = string.Empty;
             try
             {
-                if (!ConfirmPackageAction(
-                    "Export plugin files?",
-                    "This package will copy the plugin files used by your presets and pins. " +
-                    "Only export third-party plugins when their licenses allow you to share them.\n\nContinue?"))
+                using var wait = new ManualResetEventSlim(false);
+                string selected = null;
+                Exception pickerError = null;
+                Application.Instance.AsyncInvoke(() =>
+                {
+                    try
+                    {
+                        using var dialog = new SaveFileDialog
+                        {
+                            Title = preset == null ? "Export Sieve package" : "Export preset package",
+                            FileName = preset == null ? "Sieve-presets.sievepack" : SafeFileName(preset.Name) + ".sievepack"
+                        };
+                        dialog.Filters.Add(new FileFilter("Sieve package", ".sievepack"));
+                        if (dialog.ShowDialog(PackageDialogOwner) == DialogResult.Ok)
+                            selected = dialog.FileName;
+                    }
+                    catch (Exception ex)
+                    {
+                        pickerError = ex;
+                    }
+                    finally
+                    {
+                        wait.Set();
+                    }
+                });
+                wait.Wait();
+
+                if (pickerError != null)
+                    throw new InvalidOperationException(pickerError.Message, pickerError);
+                if (string.IsNullOrWhiteSpace(selected))
                     return;
 
-                var package = SievePackageArchiveService.CreateArchive(selected, _settings, _candidates);
+                var scope = preset == null ? "your presets and pins" : "the “" + preset.Name + "” preset";
+                if (!ConfirmPackageAction(
+                    "Export plugin files?",
+                    "This package will copy the plugin files used by " + scope + ". " +
+                    "Share third-party plugins only if their licenses permit redistribution.\n\nContinue?"))
+                    return;
+
+                var package = preset == null
+                    ? SievePackageArchiveService.CreateArchive(selected, _settings, _candidates)
+                    : SievePackageArchiveService.CreatePresetArchive(selected, preset, _candidates);
                 var fileCount = package.Payloads.Sum(payload => payload.Files?.Count ?? 0);
-                _packageNotice =
-                    $"Exported {package.Presets.Count} presets, {package.Payloads.Count} plugin payloads, " +
-                    $"{fileCount} files, and {package.PinnedPlugins.Count} pins to {Path.GetFileName(selected)}.";
+                var fileLabel = fileCount == 1 ? "plugin file" : "plugin files";
+                _packageNotice = preset == null
+                    ? $"Exported {package.Presets.Count} presets, {fileCount} {fileLabel}, and {package.PinnedPlugins.Count} pins to {Path.GetFileName(selected)}."
+                    : $"Exported {preset.Name} to {Path.GetFileName(selected)} with {fileCount} {fileLabel}.";
             }
             catch (Exception ex)
             {
