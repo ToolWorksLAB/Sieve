@@ -1,5 +1,10 @@
 # Sieve
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="Sieve/Assets/sieve-logo-light.svg">
+  <img src="Sieve/Assets/sieve-logo-dark.svg" alt="Sieve" width="280">
+</picture>
+
 Sieve is a Rhino 8 utility plugin for launching Grasshopper with a controlled set of loadable plugins.
 
 ## Download and install
@@ -27,7 +32,7 @@ Sieve blocks unselected candidates by renaming the loadable file with a `.sieve-
 
 ## Export and import presets
 
-Open the **⋮** menu on a preset and choose **Export package** to save an importable `.sievepack`. It includes that preset’s name, icon, description, selected plug-ins, and available companion files. Use **Export summary (.txt)** for a readable list.
+Open the **⋮** menu on a preset and choose **Export package** to save an importable `.sievepack`. It includes that preset’s name, icon, description, selected plug-ins, and available companion files. Use **Export as .txt** for a readable list.
 
 Use **Import package** in Sieve’s Settings to install a package and add its preset. Settings also has an export for the full library, including pins. Share third-party files only when their licenses permit redistribution.
 
@@ -48,6 +53,10 @@ Sieve currently detects:
 - `.ghuser`
 
 Sieve intentionally does not manage `.rhp`, `.dll`, or Rhino install-folder component files by default. `.rhp` files are Rhino-side plugins and many native `.gha` files live inside protected Rhino install folders, so renaming them can cause access-denied errors and can affect Rhino/Grasshopper itself. `.dll` files are usually dependencies, not direct Grasshopper load targets.
+
+## Plugin icons
+
+Sieve shows each plugin's own icon, read from its files without running the plugin. It looks for the icon the plugin gives Grasshopper, then its ribbon tab icon, then the image in its Yak package, then one of its component icons. User objects use the icon of one of their components. Plugins with no readable icon show their initials.
 
 ## Duplicate handling
 
@@ -77,7 +86,7 @@ Use **Choose file** if the definition uses paths relative to its own folder. Gra
 
 ## UI note
 
-Sieve uses an Eto `WebView` for the minimal black-and-white HTML interface. The UI is served from a tiny local loopback server inside the plugin, so buttons are normal browser links instead of custom WebView callback events. This keeps the modern HTML UI while avoiding the unreliable custom-scheme navigation bridge.
+Sieve uses an Eto `WebView` for the HTML interface. Its look lives in `Sieve/Assets/sieve.css` and follows the Tool Works Lab site; the logo files are drawn by `Sieve/Design/make-logo.mjs`. The UI is served from a tiny local loopback server inside the plugin, so buttons are normal browser links instead of custom WebView callback events. This keeps the modern HTML UI while avoiding the unreliable custom-scheme navigation bridge.
 
 ## UX ideas worth adding next
 
@@ -85,5 +94,4 @@ Sieve uses an Eto `WebView` for the minimal black-and-white HTML interface. The 
 - Conflict groups: detect plugins that share dependency DLLs and warn before partial disabling.
 - Health checks: record Grasshopper startup time and last load errors per preset.
 - Dry-run mode: show exactly which files will be renamed before applying.
-- Real plugin icons where the plugin assembly exposes an icon resource.
 - Author/vendor extraction from assembly metadata and Yak package metadata.

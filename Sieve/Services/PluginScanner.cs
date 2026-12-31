@@ -33,6 +33,20 @@ namespace Sieve.Services
             }
         }
 
+        public void RefreshIcons(IReadOnlyCollection<PluginCandidate> candidates)
+        {
+            foreach (var candidate in candidates)
+                candidate.IconDataUrl = ReadIcon(FirstExistingPath(candidate.CurrentPath, candidate.OriginalPath), candidate.OriginalPath);
+            KeepOneUserObjectIcon(candidates);
+        }
+
+        private static string ReadIcon(string currentPath, string originalPath)
+        {
+            return string.Equals(Path.GetExtension(originalPath), ".ghuser", StringComparison.OrdinalIgnoreCase)
+                ? EmbeddedIconReader.ReadUserObjectDataUrl(currentPath)
+                : EmbeddedIconReader.ReadPngDataUrl(currentPath, Path.GetFileNameWithoutExtension(originalPath));
+        }
+
         public void ReclassifyCachedUserObjects(IEnumerable<PluginCandidate> candidates)
         {
             foreach (var candidate in candidates ?? Enumerable.Empty<PluginCandidate>())
@@ -185,10 +199,22 @@ namespace Sieve.Services
                 IsRunning = true
             });
 
+            KeepOneUserObjectIcon(candidates.Values);
             return candidates.Values
                 .OrderBy(candidate => candidate.Name, StringComparer.OrdinalIgnoreCase)
                 .ThenBy(candidate => candidate.OriginalPath, StringComparer.OrdinalIgnoreCase)
                 .ToList();
+        }
+
+        /// <summary>User objects show as one plugin, so one icon does; hundreds would bloat the settings file.</summary>
+        private static void KeepOneUserObjectIcon(IEnumerable<PluginCandidate> candidates)
+        {
+            var extra = candidates
+                .Where(candidate => candidate.Kind == "GHUSER" && candidate.IconDataUrl.Length > 0)
+                .GroupBy(candidate => candidate.Name, StringComparer.OrdinalIgnoreCase)
+                .SelectMany(group => group.OrderBy(candidate => candidate.OriginalPath, StringComparer.OrdinalIgnoreCase).Skip(1));
+            foreach (var candidate in extra)
+                candidate.IconDataUrl = string.Empty;
         }
 
         private static PluginCandidate CreateCandidate(string currentPath, string originalPath, string sourceRoot)
@@ -209,9 +235,7 @@ namespace Sieve.Services
                 Category = userObject?.Category ?? string.Empty,
                 SubCategory = userObject?.SubCategory ?? string.Empty,
                 ComponentName = userObject?.ComponentName ?? Path.GetFileNameWithoutExtension(originalPath),
-                IconDataUrl = extension == ".gha"
-                    ? EmbeddedIconReader.ReadPngDataUrl(currentPath, Path.GetFileNameWithoutExtension(originalPath))
-                    : string.Empty,
+                IconDataUrl = ReadIcon(currentPath, originalPath),
                 Load = !disabled,
                 IsDisabled = disabled,
                 Warning = string.Empty

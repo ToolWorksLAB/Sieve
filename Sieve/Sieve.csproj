@@ -26,6 +26,8 @@
 
   <ItemGroup>
     <EmbeddedResource Include="Assets/Sieve_Food4RhinoLogo.png" LogicalName="Sieve.BrandLogo.png" />
+    <EmbeddedResource Include="Assets/sieve.css" LogicalName="Sieve.Styles.css" />
+    <EmbeddedResource Include="EmbeddedResources/plugin-utility.ico" LogicalName="Sieve.EmbeddedResources.plugin-utility.ico" />
     <EmbeddedResource Include="EmbeddedResources/streamline-core-solid---free--500x500-PNG/*.png" LogicalName="Sieve.PresetIcons.%(Filename)%(Extension)" />
   </ItemGroup>
   

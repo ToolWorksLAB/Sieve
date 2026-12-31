@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
@@ -10,12 +11,14 @@ using System.Resources;
 namespace Sieve.Services
 {
     /// <summary>
-    /// Reads high-confidence named PNG resources without loading or executing plugin code.
+    /// Finds the icon of a plugin without loading or executing its code.
     /// </summary>
     internal static class EmbeddedIconReader
     {
         private const int MaximumPluginBytes = 128 * 1024 * 1024;
         private const int MaximumIconBytes = 256 * 1024;
+        private const int MaximumSavedBytes = 128 * 1024; // the page refuses larger icons
+        private const int MaximumUserObjectBytes = 16 * 1024 * 1024;
         private const int MinimumConfidence = 75;
         private static readonly byte[] PngSignature = { 137, 80, 78, 71, 13, 10, 26, 10 };
 
@@ -54,15 +57,29 @@ namespace Sieve.Services
                         ReadResourceEntries(bytes, pluginName, candidates);
                 }
 
-                var best = candidates
+                var best = ChosenByPlugin(peReader, metadata, candidates);
+                if (best == null)
+                {
+                    var packageIcon = ReadPackageIcon(path);
+                    if (packageIcon.Length > 0)
+                        return packageIcon;
+                }
+
+                best ??= candidates
                     .Where(candidate => candidate.Score >= MinimumConfidence)
                     .OrderByDescending(candidate => candidate.Score)
                     .ThenBy(candidate => Math.Abs(candidate.Width - 24) + Math.Abs(candidate.Height - 24))
                     .ThenBy(candidate => candidate.Bytes.Length)
                     .FirstOrDefault();
-                return best == null
-                    ? string.Empty
-                    : "data:image/png;base64," + Convert.ToBase64String(best.Bytes);
+
+                // Any icon from the plugin's own components says more than its initials.
+                best ??= candidates
+                    .Where(candidate => candidate.Width == candidate.Height && candidate.Width >= 20 && candidate.Width <= 64)
+                    .OrderBy(candidate => Math.Abs(candidate.Width - 24))
+                    .ThenByDescending(candidate => candidate.Score)
+                    .ThenBy(candidate => candidate.Name, StringComparer.Ordinal)
+                    .FirstOrDefault();
+                return ToDataUrl(best);
             }
             catch
             {
@@ -71,19 +88,101 @@ namespace Sieve.Services
             }
         }
 
+        /// <summary>The icon stored in a user object (.ghuser), which is a deflated or plain archive.</summary>
+        public static string ReadUserObjectDataUrl(string path)
+        {
+            try
+            {
+                var file = new FileInfo(path);
+                if (!file.Exists || file.Length > MaximumUserObjectBytes)
+                    return string.Empty;
+
+                var candidates = new List<IconCandidate>();
+                var bytes = File.ReadAllBytes(path);
+                FindPngCandidates(bytes, string.Empty, string.Empty, candidates);
+                if (candidates.Count == 0)
+                    FindPngCandidates(Inflate(bytes), string.Empty, string.Empty, candidates);
+                return ToDataUrl(candidates.FirstOrDefault(candidate => candidate.Width <= 64 && candidate.Height <= 64));
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }
+
+        private static byte[] Inflate(byte[] bytes)
+        {
+            using var source = new DeflateStream(new MemoryStream(bytes, writable: false), CompressionMode.Decompress);
+            using var output = new MemoryStream();
+            var buffer = new byte[81920];
+            int read;
+            while (output.Length < MaximumUserObjectBytes && (read = source.Read(buffer, 0, buffer.Length)) > 0)
+                output.Write(buffer, 0, read);
+            return output.ToArray();
+        }
+
+        private static IconCandidate ChosenByPlugin(PEReader file, MetadataReader metadata, List<IconCandidate> candidates)
+        {
+            try
+            {
+                return new PluginIconCode(file, metadata).ResourceNames()
+                    .Where(name => name.Length > 1)
+                    .Select(name => candidates.FirstOrDefault(candidate =>
+                        string.Equals(candidate.Name, name, StringComparison.OrdinalIgnoreCase) ||
+                        candidate.Name.EndsWith("." + name, StringComparison.OrdinalIgnoreCase) ||
+                        candidate.Name.EndsWith("." + name + ".png", StringComparison.OrdinalIgnoreCase)))
+                    .FirstOrDefault(candidate => candidate != null);
+            }
+            catch
+            {
+                // Obfuscated plugins can hold code that cannot be read.
+                return null;
+            }
+        }
+
+        /// <summary>The icon a Yak package ships next to its manifest.</summary>
+        private static string ReadPackageIcon(string path)
+        {
+            var folder = Path.GetDirectoryName(path);
+            for (var level = 0; level < 3 && !string.IsNullOrEmpty(folder); level++, folder = Path.GetDirectoryName(folder))
+            {
+                if (!File.Exists(Path.Combine(folder, "manifest.yml")))
+                    continue;
+
+                foreach (var image in Directory.EnumerateFiles(folder, "*.png")
+                    .Where(image => Path.GetFileName(image).Contains("icon", StringComparison.OrdinalIgnoreCase))
+                    .OrderBy(image => image, StringComparer.OrdinalIgnoreCase))
+                {
+                    if (new FileInfo(image).Length > MaximumSavedBytes)
+                        continue;
+
+                    var candidates = new List<IconCandidate>();
+                    FindPngCandidates(File.ReadAllBytes(image), string.Empty, string.Empty, candidates);
+                    if (candidates.Count > 0)
+                        return ToDataUrl(candidates[0]);
+                }
+                break;
+            }
+            return string.Empty;
+        }
+
+        private static string ToDataUrl(IconCandidate icon)
+        {
+            return icon == null ? string.Empty : "data:image/png;base64," + Convert.ToBase64String(icon.Bytes);
+        }
+
         private static byte[] ReadEmbeddedResource(PEReader peReader, int resourcesRva, long resourceOffset)
         {
             try
             {
-                var content = peReader.GetSectionData(resourcesRva + checked((int)resourceOffset)).GetContent();
+                var content = peReader.GetSectionData(resourcesRva + checked((int)resourceOffset)).GetReader();
                 if (content.Length < 4)
                     return Array.Empty<byte>();
 
-                var length = content[0] | (content[1] << 8) | (content[2] << 16) | (content[3] << 24);
-                if (length <= 0 || length > content.Length - 4)
-                    return Array.Empty<byte>();
-
-                return content.Skip(4).Take(length).ToArray();
+                var length = content.ReadInt32();
+                return length <= 0 || length > content.RemainingBytes
+                    ? Array.Empty<byte>()
+                    : content.ReadBytes(length);
             }
             catch
             {
@@ -128,13 +227,14 @@ namespace Sieve.Services
                 if (!MatchesPngSignature(bytes, offset) ||
                     !TryGetPngInfo(bytes, offset, out var length, out var width, out var height))
                     continue;
-                if (length > MaximumIconBytes || width <= 0 || height <= 0 || width > 512 || height > 512)
+                if (length > MaximumSavedBytes || width <= 0 || height <= 0 || width > 512 || height > 512)
                     continue;
 
                 var png = new byte[length];
                 Buffer.BlockCopy(bytes, offset, png, 0, length);
                 candidates.Add(new IconCandidate
                 {
+                    Name = resourceName,
                     Bytes = png,
                     Width = width,
                     Height = height,
@@ -237,6 +337,7 @@ namespace Sieve.Services
 
         private sealed class IconCandidate
         {
+            public string Name { get; set; } = string.Empty;
             public byte[] Bytes { get; set; } = Array.Empty<byte>();
             public int Width { get; set; }
             public int Height { get; set; }
